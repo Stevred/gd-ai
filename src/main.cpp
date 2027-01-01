@@ -19,11 +19,16 @@ namespace ai {
     enum class Mode { Off, Learn, Watch };
     Mode mode = Mode::Off;
     bool used = false, over = false, restart = false, held = false;
-    int speed = 1, step = 0, attempts = 0;
+    bool checkpointAssist = false, checkpointPlaced = false, checkpointAssistOwned = false;
+    bool checkpointRestoreObserved = false;
+    int speed = 1, step = 0, attempts = 0, checkpointStep = 0;
+    float checkpointTargetPercent = 75.f, checkpointX = -1.f, lastPlayerX = -1.f;
     gdai::Brain brain;  // shared by every level
     bool brainLoaded = false;
-    struct Thing { float x, y; int type; };
-    std::vector<Thing> things;  // this level's objects, sorted left to right
+    struct Thing { float x, y; int kind; };
+    struct PositionSample { float x; int step; };
+    std::vector<Thing> things;  // classified gameplay objects, sorted left to right
+    std::vector<PositionSample> checkpointSamples; // maps a restored x-position back to AI ticks
     std::string sight = "nothing yet", lesson = "no crashes yet";
     float bestPercent = 0.f;
     gdai::Search search;
@@ -50,7 +55,7 @@ namespace ai {
     void loadBrain() {
         if (brainLoaded) return;
         brainLoaded = true;
-        if (auto memory = geode::utils::file::readString(Mod::get()->getSaveDir() / "brain4.txt")) {
+        if (auto memory = geode::utils::file::readString(Mod::get()->getSaveDir() / "brain6.txt")) {
             std::istringstream in(std::move(memory).unwrap());
             brain.read(in);
         } else brain.teachSpikes();
@@ -64,7 +69,141 @@ namespace ai {
         search.write(out);
         put(level, out.str());
         brain.write(memory);
-        put("brain4.txt", memory.str());
+        put("brain6.txt", memory.str());
+    }
+
+    // GameObjectType describes the object's behavior, unlike its numeric object ID.
+    // Keeping these classes separate lets the learner distinguish collision hazards,
+    // touch pads, click rings, and mode-changing portals.
+    int classifyObject(GameObjectType type) {
+        switch (type) {
+            case GameObjectType::Solid:
+            case GameObjectType::Slope:
+            case GameObjectType::Breakable:
+            case GameObjectType::CollisionObject:
+                return 0; // solid / collision geometry
+            case GameObjectType::Hazard:
+            case GameObjectType::AnimatedHazard:
+                return 1; // lethal hazards
+            case GameObjectType::YellowJumpPad:
+            case GameObjectType::PinkJumpPad:
+            case GameObjectType::RedJumpPad:
+                return 2; // jump pads
+            case GameObjectType::GravityPad:
+            case GameObjectType::SpiderPad:
+                return 3; // gravity / spider pads
+            case GameObjectType::YellowJumpRing:
+            case GameObjectType::PinkJumpRing:
+            case GameObjectType::RedJumpRing:
+                return 4; // jump rings
+            case GameObjectType::GravityRing:
+            case GameObjectType::GreenRing:
+            case GameObjectType::DropRing:
+            case GameObjectType::CustomRing:
+            case GameObjectType::SpiderOrb:
+            case GameObjectType::TeleportOrb:
+                return 5; // special orbs
+            case GameObjectType::DashRing:
+            case GameObjectType::GravityDashRing:
+                return 6; // hold-to-dash rings
+            case GameObjectType::ShipPortal:
+            case GameObjectType::CubePortal:
+            case GameObjectType::BallPortal:
+            case GameObjectType::UfoPortal:
+            case GameObjectType::WavePortal:
+            case GameObjectType::RobotPortal:
+            case GameObjectType::SpiderPortal:
+            case GameObjectType::SwingPortal:
+                return 7; // movement-mode portals
+            case GameObjectType::InverseGravityPortal:
+            case GameObjectType::NormalGravityPortal:
+            case GameObjectType::DualPortal:
+            case GameObjectType::SoloPortal:
+            case GameObjectType::RegularSizePortal:
+            case GameObjectType::MiniSizePortal:
+            case GameObjectType::InverseMirrorPortal:
+            case GameObjectType::NormalMirrorPortal:
+            case GameObjectType::GravityTogglePortal:
+                return 8; // gravity, dual, size, and mirror portals
+            case GameObjectType::TeleportPortal:
+            case GameObjectType::Modifier:
+            case GameObjectType::Special:
+            case GameObjectType::EnterEffectObject:
+                return 9; // teleporters and other trigger-like objects
+            default:
+                return -1; // decoration / collectibles without a useful movement cue
+        }
+    }
+
+    void configureCheckpointAssist(PlayLayer* pl) {
+        checkpointAssist = Mod::get()->getSettingValue<bool>("checkpoint-assist");
+        search.setAnchor(0);
+        checkpointPlaced = false;
+        checkpointStep = 0;
+        checkpointX = -1.f;
+        lastPlayerX = -1.f;
+        checkpointTargetPercent = bestPercent > 1.f
+            ? std::max(0.f, bestPercent - 4.f)
+            : 75.f;
+        checkpointAssistOwned = false;
+        checkpointRestoreObserved = false;
+        checkpointSamples.clear();
+        if (!checkpointAssist || !pl || pl->m_isPlatformer) {
+            checkpointAssist = false; // this helper is for classic-mode Practice checkpoints
+            return;
+        }
+        if (!pl->m_isPracticeMode) {
+            pl->togglePracticeMode(true);
+            checkpointAssistOwned = true;
+        }
+        pl->removeAllCheckpoints();
+        search.setAnchor(0);
+    }
+
+    void maybePlaceCheckpoint(PlayLayer* pl) {
+        if (mode != Mode::Learn || !checkpointAssist || checkpointPlaced || !pl || !pl->m_isPracticeMode
+            || !pl->m_player1 || pl->m_player1->m_isDead) return;
+        float percent = pl->getCurrentPercent();
+        if (percent < checkpointTargetPercent || held) return;
+        if (auto checkpoint = pl->markCheckpoint()) {
+            checkpointPlaced = true;
+            checkpointStep = step;
+            checkpointX = pl->m_player1->getPositionX();
+            checkpointSamples.push_back({checkpointX, checkpointStep});
+            search.setAnchor(checkpointStep);
+            lesson = fmt::format("practice checkpoint set at {:.1f}%", percent);
+            save();
+        }
+    }
+
+    bool resumeFromCheckpoint(float restoredX) {
+        // Practice Mode may restore either the AI's checkpoint or a later
+        // automatic checkpoint. Match its world position to the samples captured
+        // during the attempt so the search resumes at the corresponding tick.
+        int restoredStep = checkpointStep;
+        float closest = 1.0e9f;
+        for (auto const& sample : checkpointSamples) {
+            float distance = std::abs(sample.x - restoredX);
+            if (distance < closest) {
+                closest = distance;
+                restoredStep = sample.step;
+            }
+        }
+        if (closest > 60.f || restoredStep + 240 < checkpointStep) return false;
+
+        checkpointStep = restoredStep;
+        checkpointX = restoredX;
+        step = checkpointStep;
+        over = false;
+        held = false;
+        lastPlayerX = checkpointX;
+        checkpointRestoreObserved = false;
+        checkpointSamples.clear();
+        checkpointSamples.push_back({checkpointX, checkpointStep});
+        search.setAnchor(checkpointStep);
+        search.begin(false);
+        lesson = fmt::format("resumed near {:.1f}% checkpoint", checkpointTargetPercent);
+        return true;
     }
 
     void load(PlayLayer* pl) {
@@ -77,9 +216,10 @@ namespace ai {
         loadBrain();
         things.clear();
         for (auto object : CCArrayExt<GameObject*>(pl->m_objects)) {
-            if (object->m_objectType == GameObjectType::Decoration) continue;
-            things.push_back({object->getPositionX(), object->getPositionY(),
-                static_cast<int>(object->m_objectType)});
+            if (!object || object->m_objectType == GameObjectType::Decoration) continue;
+            int kind = classifyObject(object->m_objectType);
+            if (kind < 0) continue;
+            things.push_back({object->getPositionX(), object->getPositionY(), kind});
         }
         std::sort(things.begin(), things.end(), [](auto& a, auto& b) { return a.x < b.x; });
 
@@ -96,30 +236,34 @@ namespace ai {
         else search.read(in);
     }
 
-    // Layout view: only blocks, hazards, pads and orbs. Decoration is never seen.
+    // The AI sees object behavior classes and the player's local movement state.
+    // Decoration and trigger effects are ignored because their outcome is not static.
     gdai::Sight sense(PlayerObject* p) {
         gdai::Sight view;
         bool flying = p->m_isShip || p->m_isBird || p->m_isDart || p->m_isSwing;
         view.v[gdai::CELLS] = p->m_isOnGround;
         view.v[gdai::CELLS + 1] = p->m_isUpsideDown;
         view.v[gdai::CELLS + 2] = flying;
-        view.v[gdai::CELLS + 3] = p->m_yVelocity > 1;
-        view.v[gdai::CELLS + 4] = p->m_yVelocity < -1;
+        view.v[gdai::CELLS + 3] = p->m_yVelocity > 1.f;
+        view.v[gdai::CELLS + 4] = p->m_yVelocity < -1.f;
         view.v[gdai::CELLS + 5] = p->m_isBall || p->m_isSpider || p->m_isRobot;
         float x = p->getPositionX(), y = p->getPositionY();
+        view.worldX = x;
         float up = p->m_isUpsideDown ? -1.f : 1.f;
         auto it = std::lower_bound(things.begin(), things.end(), x - 10.f,
             [](Thing const& t, float v) { return t.x < v; });
         sight = "clear ahead";
         bool first = true;
+        static char const* names[] = {
+            "block", "hazard", "jump pad", "gravity pad", "jump ring",
+            "special orb", "dash ring", "mode portal", "state portal", "trigger"
+        };
         for (; it != things.end() && it->x < x + 230.f; ++it) {
-            int t = it->type;
-            int kind = (t == 0 || t == 25) ? 0 : (t == 2 || t == 47) ? 1 : (t >= 8 && t <= 13) ? 2 : -1;
-            if (kind < 0 || std::abs(it->y - y) > 105.f) continue;
-            view.add(it->x - x, (it->y - y) * up, kind);
+            if (std::abs(it->y - y) > 105.f) continue;
+            view.add(it->x - x, (it->y - y) * up, it->kind);
             if (first) {
-                char const* names[] = {"block", "hazard", "pad or orb"};
-                sight = fmt::format("{} {:.0f} blocks ahead", names[kind], std::max(0.f, it->x - x) / 30.f);
+                sight = fmt::format("{} {:.0f} units ahead", names[it->kind],
+                    std::max(0.f, it->x - x));
                 first = false;
             }
         }
@@ -130,7 +274,23 @@ namespace ai {
     void begin() {
         step = 0;
         over = false;
+        held = false;
         used = on();
+        lastPlayerX = -1.f;
+        checkpointRestoreObserved = false;
+        checkpointSamples.clear();
+        if (checkpointAssist) {
+            if (auto pl = PlayLayer::get(); pl && pl->m_player1)
+                checkpointSamples.push_back({pl->m_player1->getPositionX(), 0});
+        }
+        if (!checkpointAssist) search.setAnchor(0);
+        if (checkpointAssist) {
+            checkpointPlaced = false;
+            checkpointStep = 0;
+            checkpointX = -1.f;
+            if (auto pl = PlayLayer::get()) pl->removeAllCheckpoints();
+            search.setAnchor(0);
+        }
         if (on()) search.begin(mode == Mode::Watch);
     }
 
@@ -140,7 +300,7 @@ namespace ai {
 
     void finished(float percent, float x, bool completed) {
         auto pl = PlayLayer::get();
-        if (over || !pl || pl->m_isPracticeMode) return;  // checkpoints would corrupt the path
+        if (over || !pl || (pl->m_isPracticeMode && !checkpointAssist)) return;
         over = true;
         ++attempts;
         bool wasBeaten = search.beaten;
@@ -199,9 +359,11 @@ namespace ai {
         if (!show) return;
 
         static_cast<CCLabelBMFont*>(node->getChildByID("text"))->setString(fmt::format(
-            "Best {:.1f}%   Attempt {}   speed {}x\nI see: {}\nI'm {}\nTechnique: {}\nMemory: wait {:.0f}% safe, jump {:.0f}% safe\nLast: {}\n{} situations remembered",
+            "Best {:.1f}%   Attempt {}   speed {}x\nI see: {}\nI'm {}\nTechnique: {}\nMemory: wait {:.0f}%, press {:.0f}%\nCheckpoint: {}\nLast: {}\n{} situations remembered",
             bestPercent, attempts + 1, speed, sight, search.doing, search.technique,
-            search.wait * 100, search.jump * 100, lesson, brain.size()).c_str());
+            search.wait * 100, search.jump * 100,
+            checkpointPlaced ? fmt::format("{:.1f}%", checkpointTargetPercent) : "off / not set",
+            lesson, brain.size()).c_str());
         // keep the bar under the text, however many lines it has
         float y = -node->getChildByID("text")->getScaledContentSize().height - 10.f;
         node->getChildByID("back")->setPositionY(y);
@@ -231,10 +393,28 @@ class $modify(GJBaseGameLayer) {
     void processCommands(float dt, bool isHalfTick, bool isLastTick) {
         auto pl = PlayLayer::get();
         if (ai::on() && pl && static_cast<GJBaseGameLayer*>(pl) == this && !isHalfTick
-            && !ai::over && !pl->m_isPracticeMode && !pl->m_player1->m_isDead) {
-            bool down = ai::search.down(ai::step, ai::brain, [&] { return ai::sense(m_player1); });
-            if (down != ai::held) { this->handleButton(down, 1, true); ai::held = down; }
-            ++ai::step;
+            && (!pl->m_isPracticeMode || ai::checkpointAssist) && !pl->m_player1->m_isDead) {
+            float x = m_player1->getPositionX();
+            // Practice mode restores the saved player state without restarting the
+            // whole level. Detect that rewind and restart only the learned segment.
+            if (ai::checkpointAssist && ai::checkpointPlaced && ai::over
+                && ai::lastPlayerX > x + 24.f) {
+                // Fallback if a particular game build restores the checkpoint
+                // without passing through the reset/load hooks below.
+                (void)ai::resumeFromCheckpoint(x);
+            }
+            if (!ai::over) {
+                if (ai::checkpointAssist && ai::step % 4 == 0) {
+                    ai::checkpointSamples.push_back({x, ai::step});
+                    if (ai::checkpointSamples.size() > 40000)
+                        ai::checkpointSamples.erase(ai::checkpointSamples.begin(), ai::checkpointSamples.begin() + 10000);
+                }
+                ai::maybePlaceCheckpoint(pl);
+                bool down = ai::search.down(ai::step, ai::brain, [&] { return ai::sense(m_player1); });
+                if (down != ai::held) { this->handleButton(down, 1, true); ai::held = down; }
+                ++ai::step;
+            }
+            ai::lastPlayerX = x;
         }
         GJBaseGameLayer::processCommands(dt, isHalfTick, isLastTick);
     }
@@ -246,13 +426,45 @@ class $modify(PlayLayer) {
         ai::level.clear();
         ai::used = false;
         ai::held = false;
+        ai::checkpointAssist = false;
+        ai::checkpointPlaced = false;
+        ai::checkpointAssistOwned = false;
+        ai::checkpointRestoreObserved = false;
+        ai::checkpointSamples.clear();
+        ai::checkpointStep = 0;
+        ai::checkpointX = -1.f;
+        ai::lastPlayerX = -1.f;
         return PlayLayer::init(level, dontCreateObjects);
     }
 
+    void loadFromCheckpoint(CheckpointObject* checkpoint) {
+        PlayLayer::loadFromCheckpoint(checkpoint);
+        if (ai::mode == ai::Mode::Learn && ai::checkpointAssist
+            && ai::checkpointPlaced && m_isPracticeMode && checkpoint)
+            ai::checkpointRestoreObserved = true;
+    }
+
     void resetLevel() {
+        // resetLevel clears the transient active checkpoint pointer before it
+        // restores Practice Mode state. Observe loadFromCheckpoint instead, then
+        // map the restored position back to the absolute AI tick counter.
+        // WATCH must replay from the beginning, not inherit the learning
+        // checkpoint. Clear it before the game's reset routine chooses a spawn.
+        if (ai::mode == ai::Mode::Watch && ai::checkpointAssist) {
+            removeAllCheckpoints();
+            ai::checkpointPlaced = false;
+            ai::checkpointSamples.clear();
+        }
+        bool checkpointExpected = ai::mode == ai::Mode::Learn && ai::checkpointAssist
+            && ai::checkpointPlaced && m_isPracticeMode && !m_isPlatformer;
+        float beforeX = m_player1 ? m_player1->getPositionX() : -1.f;
+        ai::checkpointRestoreObserved = false;
         ai::release(this);
         PlayLayer::resetLevel();
-        ai::begin();
+        float afterX = m_player1 ? m_player1->getPositionX() : -1.f;
+        bool checkpointRespawn = checkpointExpected && afterX >= ai::checkpointX - 40.f
+            && (ai::checkpointRestoreObserved || beforeX > afterX + 24.f);
+        if (!checkpointRespawn || !ai::resumeFromCheckpoint(afterX)) ai::begin();
     }
 
     // While the AI has touched an attempt, it counts as a test: no stars, no saved progress
@@ -261,8 +473,10 @@ class $modify(PlayLayer) {
         if (ai::used) m_isTestMode = true;
         PlayLayer::destroyPlayer(player, object);
         m_isTestMode = before;
-        if (ai::on() && object != m_anticheatSpike && player->m_isDead)
+        if (ai::on() && object != m_anticheatSpike && player->m_isDead) {
             ai::finished(this->getCurrentPercent(), m_player1->getPositionX(), false);
+            if (ai::checkpointAssist) ai::release(this);
+        }
     }
 
     void levelComplete() {
@@ -317,6 +531,7 @@ class $modify(AIPauseLayer, PauseLayer) {
             ai::load(pl);
             ai::mode = ai::Mode::Learn;
             ai::used = true;
+            ai::configureCheckpointAssist(pl);
             ai::restart = true;
         } else if (ai::mode == ai::Mode::Learn) {
             ai::save();
@@ -325,6 +540,12 @@ class $modify(AIPauseLayer, PauseLayer) {
         } else {
             ai::release(pl);
             ai::mode = ai::Mode::Off;
+            if (ai::checkpointAssist && ai::checkpointAssistOwned && pl->m_isPracticeMode)
+                pl->togglePracticeMode(false);
+            ai::checkpointAssist = false;
+            ai::checkpointPlaced = false;
+            ai::checkpointSamples.clear();
+            ai::checkpointRestoreObserved = false;
         }
         rename(button, modeName());
     }

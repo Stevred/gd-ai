@@ -1,3 +1,16 @@
+# v6.0.0
+
+- Targets Geode SDK 6.2.1 for the current Geometry Dash 2.2091 release line.
+
+- Reworked timing search around the last visible hazard instead of relying on broad random offsets.
+- Sweeps increasingly wider timing windows and progressively longer button holds.
+- Adds combined-input tests, earlier-input changes, and removal/rewrite strategies after repeated failures.
+- Uses estimated player travel speed and hazard distance to place candidate inputs nearer the obstacle.
+- Adds separate sensing channels for solid blocks, hazards, touch pads, click rings/orbs, and portals.
+- Learns from safe airborne states as well as grounded and flying states.
+- Adds optional Practice Mode checkpoint recovery. Once a best progress point exists, it places a checkpoint about four percentage points earlier and retries the difficult section from there.
+- Keeps the existing per-level save-file naming and reads v5 path data; stores the expanded shared neural memory in `brain6.txt` so `brain4.txt` remains untouched.
+
 # v5.0.0
 
 - Fixed: some tested jumps were ignored, repeating the same run
@@ -41,7 +54,7 @@
 - Carries over 2.0 level progress
 - Rough memory helps in situations not seen in detail
 - After winning, also tries moving jumps slightly
-- Fixed: Forget could erase the shared memory
+- Fixed: Forget could erase shared memory
 
 # v2.0.0
 

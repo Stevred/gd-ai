@@ -1,23 +1,29 @@
 {
-  "geode": "6.2.0",
+  "geode": "6.2.1",
   "gd": { "win": "2.2091" },
-  "version": "v5.0.0",
+  "version": "v6.0.0",
   "id": "stevred.gd-ai",
   "name": "GD AI",
   "developer": "Stevred",
-  "description": "Watch an AI work out a level, jump by jump.",
+  "description": "An adaptive Geometry Dash learner with hazard-focused timing search and practice checkpoint recovery.",
   "tags": ["gameplay", "offline", "cheat"],
   "settings": {
     "show-info": {
       "type": "bool",
       "name": "Show AI info",
-      "description": "Show the attempt number and best percentage while the AI plays.",
+      "description": "Show the attempt number, best percentage, current strategy, and checkpoint status.",
       "default": true
     },
     "show-marker": {
       "type": "bool",
       "name": "Show stuck marker",
-      "description": "Draw a red line where the AI is currently stuck.",
+      "description": "Draw a red line where the AI last reached its best progress.",
+      "default": true
+    },
+    "checkpoint-assist": {
+      "type": "bool",
+      "name": "Checkpoint-assisted learning",
+      "description": "Use Practice Mode and place a checkpoint about 4 percentage points before the best progress, so later attempts can focus on the difficult section.",
       "default": true
     }
   }
