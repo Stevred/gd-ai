@@ -4,10 +4,11 @@
 #include <Geode/modify/GJBaseGameLayer.hpp>
 #include <Geode/modify/PauseLayer.hpp>
 #include <Geode/modify/PlayLayer.hpp>
+#include <Geode/utils/file.hpp>
 #include <algorithm>
 #include <cctype>
-#include <fstream>
 #include <random>
+#include <sstream>
 #include <string>
 
 using namespace geode::prelude;
@@ -38,15 +39,19 @@ namespace ai {
     }
 
     void save() {
-        std::ofstream out(Mod::get()->getSaveDir() / level);
+        std::ostringstream out;
         out << won << ' ' << bestPercent << ' ' << attempts << ' ' << best << '\n';
+        auto result = geode::utils::file::writeString(Mod::get()->getSaveDir() / level, out.str());
+        if (!result) log::warn("Could not save what the AI learned on this level");
     }
 
     void load(PlayLayer* pl) {
         level = nameOf(pl);
         best.clear(); won = false; bestPercent = 0.f; attempts = 0; fails = 0;
-        std::ifstream in(Mod::get()->getSaveDir() / level);
-        if (in) in >> won >> bestPercent >> attempts >> best;
+        auto result = geode::utils::file::readString(Mod::get()->getSaveDir() / level);
+        if (!result) return;  // nothing saved for this level yet
+        std::istringstream in(std::move(result).unwrap());
+        in >> won >> bestPercent >> attempts >> best;
     }
 
     // Called at the start of every attempt
