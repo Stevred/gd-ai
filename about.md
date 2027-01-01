@@ -2,18 +2,18 @@
 
 Watch an AI learn a level by **trial and error**, entirely inside the game. No other programs are needed.
 
-The "AI" is a search program, not a neural network or chatbot. It copies its best attempt, tries new jumps near where it died, and keeps whatever gets further.
+The "AI" is a search program, not a neural network or chatbot. It tests one new jump at a time, at every timing and length, and keeps the ones that get further. If nothing works, it goes back and changes an earlier jump.
 
 ## How to use
 
 1. Turn on **Auto-Retry** in the game settings.
 2. Open a level in normal mode and pause.
-3. Press **AI: OFF** to switch it on.
-4. Pick a speed (1x to 8x) and resume.
+3. Press **AI: OFF** to switch to **LEARN**.
+4. Pick a speed (1x to 16x) and resume.
 
 ## Buttons in the pause menu
 
-- **AI** turns the AI on or off
+- **AI** switches between OFF, LEARN and WATCH
 - **Speed** changes how fast the game runs while the AI plays
 - **Forget** clears what it learned on this level
 

@@ -1,3 +1,14 @@
+# v2.0.0
+
+- New learning method: no random presses, one tested jump at a time
+- Goes back and changes an earlier jump when stuck
+- WATCH mode to play what it knows without learning
+- Red marker where it is stuck
+- New info panel: jumps known, ideas tested, times it went back, replay errors
+- Speed up to 16x
+- Asks before forgetting a level
+- Progress from 1.x is not used: levels are learned again
+
 # v1.1.0
 
 - Far less random pressing

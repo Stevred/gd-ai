@@ -12,13 +12,6 @@ Push to GitHub and download `geode-build-win` from the Actions run, or run `geod
 
 Requires Windows, Geometry Dash 2.2091 and Geode 6.2.0.
 
-## License
+## Credits and license
 
-[MIT License](LICENSE)
-
-<details>
-<summary>Credits</summary>
-
-The code was written with AI (Claude).
-
-</details>
+The code was written with AI (Claude). Released under the [MIT License](LICENSE).

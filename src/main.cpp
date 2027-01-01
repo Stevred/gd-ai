@@ -1,173 +1,147 @@
-// GD AI: learns a level by trial and error, entirely inside the game.
+// GD AI: learns a level inside the game. The learning itself is in Search.hpp.
 #include <Geode/Geode.hpp>
 #include <Geode/modify/CCScheduler.hpp>
 #include <Geode/modify/GJBaseGameLayer.hpp>
 #include <Geode/modify/PauseLayer.hpp>
 #include <Geode/modify/PlayLayer.hpp>
+#include <Geode/ui/Popup.hpp>
 #include <Geode/utils/file.hpp>
 #include <algorithm>
 #include <cctype>
-#include <random>
+#include <map>
 #include <sstream>
 #include <string>
-#include <vector>
+#include "Search.hpp"
 
 using namespace geode::prelude;
 
 namespace ai {
-    bool on = false, used = false, dead = false, won = false, restart = false, held = false;
-    int speed = 1;
-    std::string best, now;   // one '0' or '1' for every physics step
-    std::string plan;        // what this attempt copies: the best run, sometimes minus one jump
-    std::string level;       // file name of the level that `best` belongs to
-    int keep = 0;            // how many steps of `best` this attempt copies
-    int attempts = 0, fails = 0;
+    enum class Mode { Off, Learn, Watch };
+    Mode mode = Mode::Off;
+    bool used = false, over = false, restart = false, held = false;
+    int speed = 1, step = 0, attempts = 0;
     float bestPercent = 0.f;
-    int decisionLeft = 0, pressChance = 5, longestHold = 8;
-    bool wanted = false;
-    std::mt19937 rng{std::random_device{}()};
+    gdai::Search search;
+    std::map<int, float> places;  // where in the level a run that ended on a given step was
+    std::string level;            // file that `search` belongs to
 
-    int between(int low, int high) {
-        return std::uniform_int_distribution<int>(low, high)(rng);
-    }
+    bool on() { return mode != Mode::Off; }
 
     std::string nameOf(PlayLayer* pl) {
         int id = pl->m_level->m_levelID.value();
-        if (id > 0) return fmt::format("{}.txt", id);
+        if (id > 0) return fmt::format("{}.v2.txt", id);
         std::string name = "local_";
         for (char c : std::string(pl->m_level->m_levelName))
             name += std::isalnum(static_cast<unsigned char>(c)) ? c : '_';
-        return name + ".txt";
+        return name + ".v2.txt";
     }
 
     void save() {
+        if (level.empty()) return;
         std::ostringstream out;
-        out << won << ' ' << bestPercent << ' ' << attempts << ' ' << best << '\n';
+        out << bestPercent << ' ' << attempts << '\n';
+        search.write(out);
         auto result = geode::utils::file::writeString(Mod::get()->getSaveDir() / level, out.str());
         if (!result) log::warn("Could not save what the AI learned on this level");
     }
 
     void load(PlayLayer* pl) {
         level = nameOf(pl);
-        best.clear(); won = false; bestPercent = 0.f; attempts = 0; fails = 0;
+        search.clear();
+        places.clear();
+        bestPercent = 0.f;
+        attempts = 0;
         auto result = geode::utils::file::readString(Mod::get()->getSaveDir() / level);
         if (!result) return;  // nothing saved for this level yet
         std::istringstream in(std::move(result).unwrap());
-        in >> won >> bestPercent >> attempts >> best;
-    }
-
-    // Where each press in a run starts
-    std::vector<size_t> presses(std::string const& run) {
-        std::vector<size_t> starts;
-        for (size_t i = 0; i < run.size(); ++i)
-            if (run[i] == '1' && (i == 0 || run[i - 1] == '0')) starts.push_back(i);
-        return starts;
+        if (in >> bestPercent >> attempts) search.read(in);
     }
 
     // Called at the start of every attempt
     void begin() {
-        now.clear();
-        plan = best;
-        dead = false;
-        used = on;
-        decisionLeft = 0;
-        wanted = false;
-        // Redo the end of the best run. The longer it is stuck, the further back it may go.
-        int back = between(12, std::min(120 + fails * 3, 1500));
-        keep = won ? static_cast<int>(best.size()) : std::max(0, static_cast<int>(best.size()) - back);
-        // Now and then, leave one jump out of the whole run to find out if it was needed
-        auto starts = presses(best);
-        if (!won && !starts.empty() && between(1, 6) == 1) {
-            for (size_t i = starts[between(0, static_cast<int>(starts.size()) - 1)];
-                 i < plan.size() && plan[i] == '1'; ++i)
-                plan[i] = '0';
-            keep = static_cast<int>(plan.size());
-        }
-        // A different style each attempt: few or many presses, short or long holds
-        static constexpr int chances[] = {20, 50, 90, 150};
-        pressChance = chances[between(0, 3)];
-        longestHold = between(0, 3);
-    }
-
-    // Should the button be down on this physics step? `flying` means ship, wave or swing.
-    bool decide(bool flying) {
-        size_t step = now.size();
-        if (step < static_cast<size_t>(keep) && step < plan.size()) return plan[step] == '1';
-        if (decisionLeft <= 0) {
-            static constexpr int tapHolds[] = {2, 4, 8, 16};
-            static constexpr int flyHolds[] = {4, 8, 16, 30};
-            int hold = between(1, flying ? flyHolds[longestHold] : tapHolds[longestHold]) * 3;
-            if (wanted) { wanted = false; decisionLeft = flying ? hold : 6; }
-            else if (between(1, 1000) <= (flying ? pressChance * 4 : pressChance)) {
-                wanted = true;
-                decisionLeft = hold;
-            }
-            else decisionLeft = 3;
-        }
-        --decisionLeft;
-        return wanted;
+        step = 0;
+        over = false;
+        used = on();
+        if (on()) search.begin(mode == Mode::Watch);
     }
 
     void release(GJBaseGameLayer* game) {
         if (held) { game->handleButton(false, 1, true); held = false; }
     }
 
-    void finished(float percent, bool completed) {
+    void finished(float percent, float x, bool completed) {
+        if (over) return;
+        over = true;
         ++attempts;
-        if (completed || now.size() > best.size()) {
-            best = now;
-            bestPercent = completed ? 100.f : percent;
-            won = completed;
-            fails = 0;
-            save();
-        } else {
-            // Got just as far with fewer presses: keep the tidier run
-            if (now.size() == best.size() && presses(now).size() < presses(best).size()) {
-                best = now;
-                save();
-            }
-            if (won) won = false;  // the winning replay failed, so keep searching
-            ++fails;
-            if (attempts % 25 == 0) save();
-        }
+        bool wasBeaten = search.beaten;
+        places[step] = x;
+        bool better = search.end(step, completed);
+        bestPercent = std::max(bestPercent, completed ? 100.f : percent);
+        if (completed && !wasBeaten && search.beaten)
+            Notification::create("GD AI beat the level!", NotificationIcon::Success)->show();
+        if (better || completed || attempts % 25 == 0) save();
     }
 
-    void label(PlayLayer* pl) {
-        auto panel = pl->getChildByID("ai-panel"_spr);
-        if (!panel) {
-            panel = CCNode::create();
-            panel->setID("ai-panel"_spr);
-            panel->setPosition({5.f, CCDirector::get()->getWinSize().height - 5.f});
-            pl->addChild(panel, 1000);
+    // A red line in the level where the AI is currently stuck
+    void marker(PlayLayer* pl) {
+        auto line = pl->m_objectLayer->getChildByID("ai-marker"_spr);
+        if (!line) {
+            auto red = CCLayerColor::create({255, 60, 60, 120}, 3.f, 3000.f);
+            red->setID("ai-marker"_spr);
+            pl->m_objectLayer->addChild(red, 10000);
+            line = red;
+        }
+        auto place = places.find(search.death);
+        bool show = on() && !search.beaten && place != places.end()
+            && Mod::get()->getSettingValue<bool>("show-marker");
+        line->setVisible(show);
+        if (show) line->setPosition({place->second, 0.f});
+    }
+
+    void panel(PlayLayer* pl) {
+        auto node = pl->getChildByID("ai-panel"_spr);
+        if (!node) {
+            node = CCNode::create();
+            node->setID("ai-panel"_spr);
+            node->setPosition({5.f, CCDirector::get()->getWinSize().height - 5.f});
+            pl->addChild(node, 1000);
 
             auto text = CCLabelBMFont::create("", "bigFont.fnt");
             text->setID("text");
             text->setAnchorPoint({0.f, 1.f});
-            text->setScale(0.35f);
-            panel->addChild(text);
+            text->setScale(0.3f);
+            node->addChild(text);
 
-            auto back = CCLayerColor::create({0, 0, 0, 150}, 150.f, 7.f);
-            back->setPosition({0.f, -36.f});
-            panel->addChild(back);
+            auto back = CCLayerColor::create({0, 0, 0, 150}, 150.f, 6.f);
+            back->setPosition({0.f, -44.f});
+            node->addChild(back);
 
-            auto fill = CCLayerColor::create({57, 231, 95, 255}, 0.f, 7.f);
+            auto fill = CCLayerColor::create({57, 231, 95, 255}, 0.f, 6.f);
             fill->setID("fill");
-            fill->setPosition({0.f, -36.f});
-            panel->addChild(fill);
+            fill->setPosition({0.f, -44.f});
+            node->addChild(fill);
         }
-        bool show = on && Mod::get()->getSettingValue<bool>("show-info");
-        panel->setVisible(show);
+        bool show = on() && Mod::get()->getSettingValue<bool>("show-info");
+        node->setVisible(show);
         if (!show) return;
-        static_cast<CCLabelBMFont*>(panel->getChildByID("text"))->setString(fmt::format(
-            "Learned {:.1f}% of this level{}\nTry {}   stuck for {}   jumps {}   speed {}x",
-            bestPercent, won ? " - BEATEN" : "", attempts + 1, fails, presses(best).size(), speed).c_str());
-        panel->getChildByID("fill")->setContentSize({1.5f * std::clamp(bestPercent, 0.f, 100.f), 7.f});
+
+        std::string doing;
+        if (search.beaten) doing = "Level beaten, replaying it";
+        else if (mode == Mode::Watch) doing = "Watching what it knows";
+        else doing = fmt::format("Testing jump {}: idea {} of {}",
+            search.presses.size() + 1, search.next, search.testCount());
+
+        static_cast<CCLabelBMFont*>(node->getChildByID("text"))->setString(fmt::format(
+            "Learned {:.1f}% of this level\n{}\nTry {}   jumps known {}   speed {}x\nWent back {}   replay errors {}",
+            bestPercent, doing, attempts + 1, search.presses.size(), speed,
+            search.wentBack, search.mismatches).c_str());
+        node->getChildByID("fill")->setContentSize({1.5f * std::clamp(bestPercent, 0.f, 100.f), 6.f});
     }
 }
 
 class $modify(CCScheduler) {
     void update(float dt) {
-        if (ai::on && PlayLayer::get()) dt *= ai::speed;
+        if (ai::on() && PlayLayer::get()) dt *= ai::speed;
         CCScheduler::update(dt);
     }
 };
@@ -177,19 +151,19 @@ class $modify(GJBaseGameLayer) {
         auto pl = PlayLayer::get();
         if (pl && static_cast<GJBaseGameLayer*>(pl) == this) {
             if (ai::restart) { ai::restart = false; pl->resetLevel(); }
-            ai::label(pl);
+            ai::panel(pl);
+            ai::marker(pl);
         }
         GJBaseGameLayer::update(dt);
     }
 
     void processCommands(float dt, bool isHalfTick, bool isLastTick) {
         auto pl = PlayLayer::get();
-        if (ai::on && pl && static_cast<GJBaseGameLayer*>(pl) == this && !isHalfTick
-            && !ai::dead && !pl->m_player1->m_isDead) {
-            auto player = pl->m_player1;
-            bool down = ai::decide(player->m_isShip || player->m_isDart || player->m_isSwing);
+        if (ai::on() && pl && static_cast<GJBaseGameLayer*>(pl) == this && !isHalfTick
+            && !ai::over && !pl->m_player1->m_isDead) {
+            bool down = ai::search.down(ai::step);
             if (down != ai::held) { this->handleButton(down, 1, true); ai::held = down; }
-            ai::now += down ? '1' : '0';
+            ++ai::step;
         }
         GJBaseGameLayer::processCommands(dt, isHalfTick, isLastTick);
     }
@@ -197,7 +171,8 @@ class $modify(GJBaseGameLayer) {
 
 class $modify(PlayLayer) {
     bool init(GJGameLevel* level, bool dontCreateObjects) {
-        ai::on = false;  // always starts switched off in a new level
+        ai::mode = ai::Mode::Off;  // always starts switched off in a new level
+        ai::level.clear();
         ai::used = false;
         ai::held = false;
         return PlayLayer::init(level, dontCreateObjects);
@@ -215,17 +190,12 @@ class $modify(PlayLayer) {
         if (ai::used) m_isTestMode = true;
         PlayLayer::destroyPlayer(player, object);
         m_isTestMode = before;
-        if (ai::on && !ai::dead && object != m_anticheatSpike && player->m_isDead) {
-            ai::dead = true;
-            ai::finished(this->getCurrentPercent(), false);
-        }
+        if (ai::on() && object != m_anticheatSpike && player->m_isDead)
+            ai::finished(this->getCurrentPercent(), m_player1->getPositionX(), false);
     }
 
     void levelComplete() {
-        if (ai::on && !ai::dead) {
-            ai::dead = true;
-            ai::finished(100.f, true);
-        }
+        if (ai::on()) ai::finished(100.f, m_player1->getPositionX(), true);
         bool before = m_isTestMode;
         if (ai::used) m_isTestMode = true;
         PlayLayer::levelComplete();
@@ -233,8 +203,8 @@ class $modify(PlayLayer) {
     }
 
     void onQuit() {
-        if (ai::on) ai::save();
-        ai::on = false;
+        if (ai::on()) ai::save();
+        ai::mode = ai::Mode::Off;
         PlayLayer::onQuit();
     }
 };
@@ -252,9 +222,14 @@ class $modify(AIPauseLayer, PauseLayer) {
             button->setPosition({55.f, y});
             menu->addChild(button);
         };
-        add(ai::on ? "AI: ON" : "AI: OFF", 80.f, menu_selector(AIPauseLayer::onAI));
+        add(modeName(), 80.f, menu_selector(AIPauseLayer::onMode));
         add(fmt::format("Speed {}x", ai::speed), 52.f, menu_selector(AIPauseLayer::onSpeed));
         add("Forget", 24.f, menu_selector(AIPauseLayer::onForget));
+    }
+
+    static std::string modeName() {
+        if (ai::mode == ai::Mode::Learn) return "AI: LEARN";
+        return ai::mode == ai::Mode::Watch ? "AI: WATCH" : "AI: OFF";
     }
 
     static void rename(CCObject* button, std::string const& text) {
@@ -262,27 +237,43 @@ class $modify(AIPauseLayer, PauseLayer) {
         static_cast<ButtonSprite*>(item->getNormalImage())->setString(text.c_str());
     }
 
-    void onAI(CCObject* button) {
+    // OFF -> LEARN -> WATCH -> OFF
+    void onMode(CCObject* button) {
         auto pl = PlayLayer::get();
         if (!pl) return;
-        ai::on = !ai::on;
-        if (ai::on) { ai::load(pl); ai::used = true; ai::restart = true; }
-        else { ai::release(pl); ai::save(); }
-        rename(button, ai::on ? "AI: ON" : "AI: OFF");
+        if (ai::mode == ai::Mode::Off) {
+            ai::load(pl);
+            ai::mode = ai::Mode::Learn;
+            ai::used = true;
+            ai::restart = true;
+        } else if (ai::mode == ai::Mode::Learn) {
+            ai::save();
+            ai::mode = ai::Mode::Watch;
+            ai::restart = true;
+        } else {
+            ai::release(pl);
+            ai::mode = ai::Mode::Off;
+        }
+        rename(button, modeName());
     }
 
     void onSpeed(CCObject* button) {
-        ai::speed = ai::speed >= 8 ? 1 : ai::speed * 2;
+        ai::speed = ai::speed >= 16 ? 1 : ai::speed * 2;
         rename(button, fmt::format("Speed {}x", ai::speed));
     }
 
     void onForget(CCObject*) {
-        auto pl = PlayLayer::get();
-        if (!pl) return;
-        ai::level = ai::nameOf(pl);
-        ai::best.clear(); ai::won = false; ai::bestPercent = 0.f; ai::attempts = 0; ai::fails = 0;
-        ai::save();
-        ai::restart = ai::on;
-        Notification::create("AI memory for this level cleared")->show();
+        geode::createQuickPopup("Forget level", "Clear everything the AI learned on this level?",
+            "Cancel", "Forget", [](FLAlertLayer*, bool yes) {
+                auto pl = PlayLayer::get();
+                if (!yes || !pl) return;
+                ai::level = ai::nameOf(pl);
+                ai::search.clear();
+                ai::places.clear();
+                ai::bestPercent = 0.f;
+                ai::attempts = 0;
+                ai::save();
+                ai::restart = ai::on();
+            });
     }
 };

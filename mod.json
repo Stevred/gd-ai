@@ -1,17 +1,23 @@
 {
   "geode": "6.2.0",
   "gd": { "win": "2.2091" },
-  "version": "v1.1.0",
+  "version": "v2.0.0",
   "id": "stevred.gd-ai",
   "name": "GD AI",
   "developer": "Stevred",
-  "description": "Watch a trial-and-error AI learn to beat a level.",
+  "description": "Watch an AI work out a level, jump by jump.",
   "tags": ["gameplay", "offline", "cheat"],
   "settings": {
     "show-info": {
       "type": "bool",
       "name": "Show AI info",
       "description": "Show the try number and best percentage while the AI plays.",
+      "default": true
+    },
+    "show-marker": {
+      "type": "bool",
+      "name": "Show stuck marker",
+      "description": "Draw a red line where the AI is currently stuck.",
       "default": true
     }
   }
