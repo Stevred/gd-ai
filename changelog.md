@@ -1,5 +1,17 @@
 # Changelog
 
+## 6.7.0
+- Added eight separate player-mode features: cube, ship, ball, UFO, wave, robot, spider, and swing, plus four vertical-velocity bins.
+- Tag every newly learned press interval with the mode it was learned in; saved intervals from cube no longer continue as ship controls after a mode portal.
+- Insert a short release after mode transitions to prevent the previous mode's held input from carrying into the new physics state.
+- If a mode has not been learned yet, switch to mode-aware learning immediately instead of replaying another mode's decisions.
+- Added visual safe-lane steering for ship and wave using the next visible block/hazard columns and measured vertical velocity.
+- Added continuous-flight hold -> release -> hold experiments with separate ship, wave, and swing timing ranges. Ship hold/release experiments are clamped to the known playable window, guaranteeing the release happens before the previous failure point instead of after it.
+- Added distinct exploratory hold/release profiles for UFO, ball, spider, robot, and cube.
+- Import the old shared `brain6.txt` weights and lessons into the larger `brain7.txt` network without overwriting the old file.
+- Added a compact three-line HUD enabled by default; full diagnostics remain available by turning Compact AI HUD off.
+- Added the `GDAI67` save extension for per-input mode tags while preserving existing `.v3.txt` level filenames and older save reads.
+
 ## 6.6.0
 - Fixed the repeat-input loop: a new jump inserted inside an existing hold no longer counts as a different experiment.
 - Added explicit release windows that take priority over normal and forced jump presses, allowing long holds to be split into separate timed actions.

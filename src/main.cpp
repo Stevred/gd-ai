@@ -1,4 +1,4 @@
-// GD AI 6.6.0: release-gap search, per-attempt timing mutation, and stall recovery. Search logic is in Search.hpp.
+// GD AI 6.7.0: mode-aware flight control, per-mode learning, and a compact HUD. Search logic is in Search.hpp.
 #include <Geode/Geode.hpp>
 #include <Geode/modify/CCScheduler.hpp>
 #include <Geode/modify/GJBaseGameLayer.hpp>
@@ -32,6 +32,7 @@ namespace ai {
     std::vector<PositionSample> checkpointSamples; // maps a restored x-position back to AI ticks
     std::string sight = "nothing yet", lesson = "no crashes yet";
     float bestPercent = 0.f;
+    int currentMode = gdai::Cube;
     gdai::Search search;
     std::map<int, float> places;  // where in the level a run that ended on a given step was
     std::string level;            // file that `search` belongs to
@@ -69,14 +70,44 @@ namespace ai {
             log::warn("Could not save {}", name);
     }
 
-    // must happen before any save, or an unread memory file would be overwritten
+    int modeOf(PlayerObject* p) {
+        if (!p) return gdai::Cube;
+        if (p->m_isShip) return gdai::Ship;
+        if (p->m_isDart) return gdai::Wave;
+        if (p->m_isSwing) return gdai::Swing;
+        if (p->m_isBird) return gdai::Ufo;
+        if (p->m_isBall) return gdai::Ball;
+        if (p->m_isRobot) return gdai::Robot;
+        if (p->m_isSpider) return gdai::Spider;
+        return gdai::Cube;
+    }
+
+    const char* modeName(int mode) {
+        static constexpr char const* names[] = {
+            "CUBE", "SHIP", "BALL", "UFO", "WAVE", "ROBOT", "SPIDER", "SWING"
+        };
+        return mode >= 0 && mode < static_cast<int>(std::size(names)) ? names[mode] : "UNKNOWN";
+    }
+
+    // New mode/velocity features use brain7.txt. The old brain6.txt remains
+    // untouched and is imported once, preserving its original object-grid and
+    // six player-feature weights before the new mode channels are learned.
     void loadBrain() {
         if (brainLoaded) return;
         brainLoaded = true;
-        if (auto memory = geode::utils::file::readString(Mod::get()->getSaveDir() / "brain6.txt")) {
+        auto dir = Mod::get()->getSaveDir();
+        if (auto memory = geode::utils::file::readString(dir / "brain7.txt")) {
             std::istringstream in(std::move(memory).unwrap());
             brain.read(in);
-        } else brain.teachSpikes();
+            return;
+        }
+        if (auto legacy = geode::utils::file::readString(dir / "brain6.txt")) {
+            std::istringstream in(std::move(legacy).unwrap());
+            brain.readLegacy(in);
+            log::info("Imported 6.6 learning memory into brain7.txt format");
+            return;
+        }
+        brain.teachSpikes();
     }
 
     void save() {
@@ -87,7 +118,7 @@ namespace ai {
         search.write(out);
         put(level, out.str());
         brain.write(memory);
-        put("brain6.txt", memory.str());
+        put("brain7.txt", memory.str());
     }
 
     // GameObjectType describes the object's behavior, unlike its numeric object ID.
@@ -274,7 +305,8 @@ namespace ai {
     // Decoration and trigger effects are ignored because their outcome is not static.
     gdai::Sight sense(PlayerObject* p) {
         gdai::Sight view;
-        bool flying = p->m_isShip || p->m_isBird || p->m_isDart || p->m_isSwing;
+        int mode = modeOf(p);
+        bool flying = mode == gdai::Ship || mode == gdai::Ufo || mode == gdai::Wave || mode == gdai::Swing;
         view.v[gdai::CELLS] = p->m_isOnGround;
         view.v[gdai::CELLS + 1] = p->m_isUpsideDown;
         view.v[gdai::CELLS + 2] = flying;
@@ -284,6 +316,7 @@ namespace ai {
         float x = p->getPositionX(), y = p->getPositionY();
         view.worldX = x;
         float up = p->m_isUpsideDown ? -1.f : 1.f;
+        view.setMotion(mode, p->m_yVelocity * up);
         auto it = std::lower_bound(things.begin(), things.end(), x - 10.f,
             [](Thing const& t, float v) { return t.x < v; });
         sight = "clear ahead";
@@ -306,23 +339,23 @@ namespace ai {
 
     // Called at the start of every attempt
     void begin() {
+        auto pl = PlayLayer::get();
         step = 0;
         over = false;
         held = false;
         used = on();
+        currentMode = pl && pl->m_player1 ? modeOf(pl->m_player1) : gdai::Cube;
         lastPlayerX = -1.f;
         checkpointRestoreObserved = false;
         checkpointSamples.clear();
-        if (checkpointAssist) {
-            if (auto pl = PlayLayer::get(); pl && pl->m_player1)
-                checkpointSamples.push_back({pl->m_player1->getPositionX(), 0});
-        }
+        if (checkpointAssist && pl && pl->m_player1)
+            checkpointSamples.push_back({pl->m_player1->getPositionX(), 0});
         if (!checkpointAssist) search.setAnchor(0);
         if (checkpointAssist) {
             checkpointPlaced = false;
             checkpointStep = 0;
             checkpointX = -1.f;
-            if (auto pl = PlayLayer::get()) pl->removeAllCheckpoints();
+            if (pl) pl->removeAllCheckpoints();
             search.setAnchor(0);
         }
         if (on()) search.begin(mode == Mode::Watch);
@@ -404,14 +437,27 @@ namespace ai {
         node->setVisible(show);
         if (!show) return;
 
-        static_cast<CCLabelBMFont*>(node->getChildByID("text"))->setString(fmt::format(
-            "Best {:.1f}%   Attempt {}   speed {}x\nI see: {}\nTarget: {}\nI'm {}\nTechnique: {}\nMemory: wait {:.0f}%, press {:.0f}%\nExperiments: {}   duplicate skips: {}\nCandidate tick {} / {}   release gaps: {}\nStall recoveries: {}\nPractice checkpoint: {}\nLast: {}\n{} situations remembered",
-            bestPercent, attempts + 1, speed, sight, targetInfo(), search.doing, search.technique,
-            search.wait * 100, search.jump * 100, search.experimentCount(), search.duplicateCount(),
-            search.lastCandidateStart(), search.lastCandidateLength(), search.releaseGapCount(),
-            search.motionStallEvents(),
-            checkpointPlaced ? fmt::format("{:.1f}%", checkpointTargetPercent) : "off / not set",
-            lesson, brain.size()).c_str());
+        auto label = static_cast<CCLabelBMFont*>(node->getChildByID("text"));
+        bool compact = Mod::get()->getSettingValue<bool>("compact-hud");
+        label->setScale(compact ? 0.24f : 0.3f);
+        if (compact) {
+            const char* state = held ? "HOLD" : "RELEASE";
+            label->setString(fmt::format(
+                "AI {}  BEST {:.1f}%  TRY {}  {}x\n{}  {}  {}\nEXP {}  STALL {}",
+                mode == Mode::Learn ? "LEARN" : "WATCH", bestPercent, attempts + 1, speed,
+                modeName(modeOf(pl->m_player1)), state, targetInfo(),
+                search.experimentCount(), search.motionStallEvents()).c_str());
+        } else {
+            label->setString(fmt::format(
+                "Best {:.1f}%   Attempt {}   speed {}x\nMode: {}   I see: {}\nTarget: {}\nI'm {}\nTechnique: {}\nMemory: wait {:.0f}%, press {:.0f}%\nExperiments: {}   duplicate skips: {}\nCandidate tick {} / {}   release gaps: {}\nMode changes: {}   stall recoveries: {}\nPractice checkpoint: {}\nLast: {}\n{} situations remembered",
+                bestPercent, attempts + 1, speed, modeName(modeOf(pl->m_player1)), sight, targetInfo(),
+                search.doing, search.technique, search.wait * 100, search.jump * 100,
+                search.experimentCount(), search.duplicateCount(), search.lastCandidateStart(),
+                search.lastCandidateLength(), search.releaseGapCount(), search.modeSwitchEvents(),
+                search.motionStallEvents(),
+                checkpointPlaced ? fmt::format("{:.1f}%", checkpointTargetPercent) : "off / not set",
+                lesson, brain.size()).c_str());
+        }
         // keep the bar under the text, however many lines it has
         float y = -node->getChildByID("text")->getScaledContentSize().height - 10.f;
         node->getChildByID("back")->setPositionY(y);
@@ -458,11 +504,13 @@ class $modify(GJBaseGameLayer) {
                         ai::checkpointSamples.erase(ai::checkpointSamples.begin(), ai::checkpointSamples.begin() + 10000);
                 }
                 ai::maybePlaceCheckpoint(pl);
+                ai::currentMode = ai::modeOf(m_player1);
                 bool down = ai::search.down(
                     ai::step, ai::brain, [&] { return ai::sense(m_player1); },
                     Mod::get()->getSettingValue<bool>("object-aware-targets"),
                     Mod::get()->getSettingValue<bool>("adaptive-holds"),
-                    Mod::get()->getSettingValue<bool>("anti-stall-recovery"));
+                    Mod::get()->getSettingValue<bool>("anti-stall-recovery"),
+                    ai::currentMode);
                 if (down != ai::held) { this->handleButton(down, 1, true); ai::held = down; }
                 ++ai::step;
             }
@@ -475,6 +523,7 @@ class $modify(GJBaseGameLayer) {
 class $modify(PlayLayer) {
     bool init(GJGameLevel* level, bool dontCreateObjects) {
         ai::mode = ai::Mode::Off;  // always starts switched off in a new level
+        ai::currentMode = gdai::Cube;
         ai::level.clear();
         ai::used = false;
         ai::held = false;

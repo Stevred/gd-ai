@@ -1,4 +1,4 @@
-// GD AI 6.6.0 learning engine.
+// GD AI 6.7.0 learning engine: each input is tied to a player mode, and continuous flight modes use visual lane cues.
 // A level is learned as a sequence of button intervals. When progress stalls,
 // the search concentrates on the last known hazard instead of blindly changing
 // a random point in the whole run.
@@ -24,14 +24,76 @@ constexpr int GRID_H = 7;
 constexpr int OBJECT_KINDS = 10; // distinct collision, pad, orb, dash, and portal behaviors
 constexpr int CELLS = GRID_W * GRID_H * OBJECT_KINDS;
 constexpr int PLAYER_INPUTS = 6;
-constexpr int INPUTS = CELLS + PLAYER_INPUTS;
+constexpr int MODE_COUNT = 8; // cube, ship, ball, ufo, wave, robot, spider, swing
+constexpr int VELOCITY_BINS = 4;
+constexpr int LEGACY_INPUTS = CELLS + PLAYER_INPUTS;
+constexpr int MODE_FEATURE_BASE = LEGACY_INPUTS;
+constexpr int VELOCITY_FEATURE_BASE = MODE_FEATURE_BASE + MODE_COUNT;
+constexpr int INPUTS = VELOCITY_FEATURE_BASE + VELOCITY_BINS;
 constexpr int HIDDEN = 32;
+
+enum ControlMode : int {
+    Cube = 0, Ship = 1, Ball = 2, Ufo = 3,
+    Wave = 4, Robot = 5, Spider = 6, Swing = 7
+};
 
 struct Sight {
     std::array<uint8_t, INPUTS> v{};
     // Runtime-only position. It is intentionally not part of the neural input or
     // the saved lesson key; it is used to estimate how many ticks remain to a hazard.
     float worldX = 0.f;
+    float verticalVelocity = 0.f; // positive means rising relative to gravity
+
+    void setMotion(int mode, float velocity) {
+        mode = std::clamp(mode, 0, MODE_COUNT - 1);
+        for (int i = 0; i < MODE_COUNT; ++i) v[MODE_FEATURE_BASE + i] = 0;
+        v[MODE_FEATURE_BASE + mode] = 1;
+        verticalVelocity = std::clamp(velocity, -40.f, 40.f);
+        for (int i = 0; i < VELOCITY_BINS; ++i) v[VELOCITY_FEATURE_BASE + i] = 0;
+        int bin = verticalVelocity < -5.f ? 0
+            : verticalVelocity < -0.8f ? 1
+            : verticalVelocity > 5.f ? 3 : 2;
+        v[VELOCITY_FEATURE_BASE + bin] = 1;
+    }
+
+    int modeId() const {
+        for (int i = 0; i < MODE_COUNT; ++i)
+            if (v[MODE_FEATURE_BASE + i]) return i;
+        return Cube;
+    }
+
+    // Visual steering hint for modes with continuous vertical control (ship and
+    // wave). It looks for a clear lane in the next few object columns and uses
+    // velocity to avoid continuing to climb/fall when the lane is open.
+    int flightHint() const {
+        std::array<float, GRID_H> risk{};
+        bool found = false;
+        for (int col = 0; col < 6; ++col) {
+            float weight = 1.f / (1.f + 0.35f * col);
+            for (int row = 0; row < GRID_H; ++row) {
+                int base = (row * GRID_W + col) * OBJECT_KINDS;
+                if (v[base] || v[base + 1]) {
+                    found = true;
+                    risk[row] += weight * (v[base + 1] ? 3.f : 1.5f);
+                    if (row > 0) risk[row - 1] += weight * 0.6f;
+                    if (row + 1 < GRID_H) risk[row + 1] += weight * 0.6f;
+                }
+            }
+        }
+        if (found) {
+            int safest = 3;
+            float score = std::numeric_limits<float>::max();
+            for (int row = 1; row < GRID_H - 1; ++row) {
+                float candidate = risk[row] + std::abs(row - 3) * 0.06f;
+                if (candidate < score) { score = candidate; safest = row; }
+            }
+            if (safest >= 4) return 1;  // clear lane is above
+            if (safest <= 2) return -1; // clear lane is below
+        }
+        if (verticalVelocity < -0.8f) return 1;
+        if (verticalVelocity > 0.8f) return -1;
+        return 0;
+    }
 
     void add(float dx, float dy, int kind) {
         if (kind < 0 || kind >= OBJECT_KINDS) return;
@@ -172,6 +234,42 @@ struct Brain {
         study(45000);
     }
 
+    // Import the 6.6 brain without modifying brain6.txt. The first six player
+    // features and the object grid retain their original indices, so old hidden
+    // weights can be copied directly and the new mode/velocity inputs start
+    // with the constructor's small random weights.
+    void readLegacy(std::istream& in) {
+        Brain fresh;
+        *this = std::move(fresh);
+        constexpr size_t OLD_WEIGHT_COUNT = (LEGACY_INPUTS + 2) * HIDDEN + 1;
+        std::vector<float> oldWeights(OLD_WEIGHT_COUNT);
+        for (auto& value : oldWeights) {
+            if (!(in >> value) || !std::isfinite(value) || std::abs(value) > 1000.f) {
+                *this = Brain();
+                teachSpikes();
+                return;
+            }
+        }
+        for (int j = 0; j < HIDDEN; ++j) {
+            float* dst = &w[j * (INPUTS + 2)];
+            float const* src = &oldWeights[j * (LEGACY_INPUTS + 2)];
+            std::copy(src, src + LEGACY_INPUTS + 2, dst);
+        }
+        w.back() = oldWeights.back();
+
+        int press = 0, index = 0;
+        while (in >> press) {
+            Sight lesson;
+            bool terminated = false;
+            while (in >> index) {
+                if (index < 0) { terminated = true; break; }
+                if (index < LEGACY_INPUTS) lesson.v[index] = 1;
+            }
+            if (!terminated) break;
+            remember(lesson, press != 0);
+        }
+    }
+
     void write(std::ostream& out) const {
         for (float x : w) out << x << ' ';
         for (int press = 0; press < 2; ++press) {
@@ -206,7 +304,7 @@ struct Brain {
     }
 };
 
-struct Press { int start, length; }; // 240 physics ticks per second
+struct Press { int start, length; int mode = -1; }; // mode -1 is legacy/unbound
 
 class Search {
 public:
@@ -234,6 +332,8 @@ public:
     int lastCandidateLength() const { return candidateLength; }
     int lastCandidateMode() const { return candidateMode; }
     int motionStallEvents() const { return stallEvents; }
+    int currentControlMode() const { return frontierMode; }
+    int modeSwitchEvents() const { return modeSwitchEventsCount; }
     void setRandomSeed(uint32_t seed) { rng.seed(seed); }
 
     void begin(bool watch) {
@@ -248,12 +348,16 @@ public:
         cut = std::numeric_limits<int>::max();
         attemptTargetStep = -1;
         attemptTargetKind = -1;
+        attemptTargetMode = -1;
         previousSampleStep = -1;
         previousSampleX = 0.f;
         estimatedSpeedPerTick = 0.f;
         brainHoldTicks = 0;
         brainReleaseTicks = 0;
         lastBrainWasFlying = false;
+        lastBrainMode = Cube;
+        lastControlMode = -1;
+        modeSwitchReleaseUntil = -1;
         motionProbeStep = -1;
         motionProbeX = 0.f;
         stagnantWindows = 0;
@@ -301,26 +405,56 @@ public:
     template <class Sense>
     bool down(int step, Brain& brain, Sense sense,
               bool objectAwareTargets = true, bool adaptiveHolds = true,
-              bool antiStall = true) {
+              bool antiStall = true, int currentMode = -1) {
         bool press = false;
+        int effectiveMode = currentMode < 0 ? Cube : std::clamp(currentMode, 0, MODE_COUNT - 1);
+        if (currentMode >= 0) {
+            if (lastControlMode >= 0 && effectiveMode != lastControlMode) {
+                modeSwitchReleaseUntil = step + 3;
+                brainHoldTicks = 0;
+                brainReleaseTicks = 0;
+                choice = false;
+                ++modeSwitchEventsCount;
+                frontierTargetStep = -1;
+                frontierTargetKind = -1;
+                frontierTargetMode = -1;
+                attemptTargetStep = -1;
+                attemptTargetKind = -1;
+                attemptTargetMode = -1;
+                previousSampleStep = -1;
+                estimatedSpeedPerTick = 0.f;
+            }
+            lastControlMode = effectiveMode;
+            frontierMode = effectiveMode;
+        }
         // best is the complete, known input schedule up to bestStep. Earlier
         // versions stopped replaying that schedule at `cut` and asked the neural
         // net to decide again, so edited timings were saved but never executed.
         // Replaying the candidate schedule makes every timing/hold/removal edit
         // real. Neural exploration is reserved for the section beyond the frontier.
         int replayUntil = bestStep;
-        for (auto const& p : best)
+        bool hasModeSchedule = false;
+        for (auto const& p : best) {
             replayUntil = std::max(replayUntil, p.start + p.length - 1);
-        bool knownPath = watching || beaten || step <= replayUntil;
+            if (p.mode < 0 || p.mode == effectiveMode) hasModeSchedule = true;
+        }
+        // If a best path was learned only in cube and then enters an unseen ship
+        // section, do not replay cube's wait/jump decisions as though ship physics
+        // were already known. Start mode-aware learning immediately in that mode.
+        bool knownPath = watching || beaten
+            || (step <= replayUntil && hasModeSchedule);
         if (knownPath) {
             doing = beaten ? "replaying the winning path" : "replaying the candidate path";
-            for (auto const& p : best) {
+            for (auto& p : best) {
                 if (step >= p.start && step < p.start + p.length) {
-                    press = true;
-                    break;
+                    // Bind old 6.6 schedules to the mode in which each interval
+                    // first executes. A cube hold can no longer leak through a
+                    // portal and become a permanent ship thrust input.
+                    if (p.mode < 0) p.mode = effectiveMode;
+                    if (p.mode == effectiveMode) press = true;
                 }
             }
-            if (forcing(step)) {
+            if (forcing(step, effectiveMode)) {
                 press = true;
                 doing = "testing a new input";
             }
@@ -330,23 +464,38 @@ public:
                 seen.push_back({step, key, press});
             }
         } else {
-            if (step % 4 == 0 && brainReleaseTicks == 0) {
+            int decisionInterval = (effectiveMode == Ship || effectiveMode == Wave) ? 2 : 4;
+            if (step % decisionInterval == 0 && brainReleaseTicks == 0) {
                 Sight key = sense();
                 updateTargetEstimate(step, key, objectAwareTargets);
                 jump = brain.think(key);
                 wait = 1.f - jump;
                 choice = jump > 0.5f;
                 lastBrainWasFlying = key.flying();
+                lastBrainMode = effectiveMode;
                 doing = choice ? "memory says press" : "memory says wait";
 
-                // An unfamiliar state should be explored, not interpreted as a
-                // confident instruction to wait. Increase exploration as the
-                // learner gets stuck, while retaining confident learned choices.
+                // Ship and wave are continuous vertical controls: pressing adds
+                // upward force and releasing allows the player to descend. Use
+                // nearby obstacle lanes plus measured vertical velocity, rather
+                // than treating these modes like a cube's tap-to-jump mechanic.
+                int visualHint = (effectiveMode == Ship || effectiveMode == Wave)
+                    ? key.flightHint() : 0;
+                bool visuallyGuided = visualHint != 0;
+                if (visuallyGuided) {
+                    choice = visualHint > 0;
+                    doing = effectiveMode == Ship ? "visual ship steering" : "visual wave steering";
+                }
+
+                // Exploration remains active, but never randomly reverses a
+                // non-neutral visual steering decision in the same control tick.
                 float uncertainty = 1.f - std::abs(jump - 0.5f) * 2.f;
                 float exploreRate = std::clamp(
                     0.16f + uncertainty * 0.58f + std::min(stuck, 40) * 0.004f,
                     0.16f, 0.84f);
-                if (pick(0, 999) < static_cast<int>(exploreRate * 1000.f)) {
+                if (effectiveMode == Ship || effectiveMode == Wave)
+                    exploreRate = std::min(exploreRate, 0.12f + std::min(stuck, 30) * 0.006f);
+                if (!visuallyGuided && pick(0, 999) < static_cast<int>(exploreRate * 1000.f)) {
                     choice = pick(0, 1) != 0;
                     doing = "exploring a different input";
                 }
@@ -366,29 +515,36 @@ public:
                     // Avoid the endless held-jump failure mode in unexplored
                     // sections. Flying modes need longer control windows than
                     // cube/robot-style modes; known, learned holds are untouched.
-                    int maxHold = lastBrainWasFlying ? 180 : 48;
+                    int baseHold = 48, capHold = 240, baseRelease = 4;
+                    switch (lastBrainMode) {
+                        case Ship:   baseHold = 72; capHold = 180; baseRelease = 18; break;
+                        case Wave:   baseHold = 18; capHold = 48;  baseRelease = 12; break;
+                        case Swing:  baseHold = 48; capHold = 120; baseRelease = 18; break;
+                        case Ufo:    baseHold = 3;  capHold = 8;   baseRelease = 8; break;
+                        case Ball:   baseHold = 2;  capHold = 4;   baseRelease = 10; break;
+                        case Spider: baseHold = 2;  capHold = 6;   baseRelease = 8; break;
+                        case Robot:  baseHold = 48; capHold = 180; baseRelease = 6; break;
+                        default: break;
+                    }
+                    int maxHold = baseHold;
                     if (adaptiveHolds) {
-                        // Each group of failed attempts expands the tested hold
-                        // window. This avoids both the old infinite hold and a
-                        // fixed short limit that could never learn long controls.
-                        int growth = std::min(stuck, 40) * 6;
-                        maxHold = std::min(lastBrainWasFlying ? 360 : 240,
-                            (lastBrainWasFlying ? 120 : 48) + growth);
+                        int growth = std::min(stuck, 40) * (lastBrainMode == Ship ? 3 : 4);
+                        maxHold = std::min(capHold, baseHold + growth);
                     }
                     if (brainHoldTicks >= maxHold) {
                         press = false;
                         choice = false;
                         brainHoldTicks = 0;
                         brainReleaseTicks = adaptiveHolds
-                            ? 4 + std::min(stuck / 5, 8) : 4;
-                        doing = "breaking a repeated hold";
+                            ? baseRelease + std::min(stuck / 5, 12) : baseRelease;
+                        doing = "releasing for mode control";
                     }
                 } else {
                     brainHoldTicks = 0;
                 }
             }
 
-            if (forcing(step)) {
+            if (forcing(step, effectiveMode)) {
                 press = true;
                 doing = "testing a new input";
             }
@@ -396,7 +552,7 @@ public:
 
         // Release windows have final priority over ordinary and forced presses.
         // This is what lets an experiment split a long, otherwise endless hold.
-        if (releasing(step)) {
+        if (releasing(step, effectiveMode)) {
             press = false;
             doing = "testing a release gap";
         }
@@ -428,8 +584,17 @@ public:
             doing = "breaking a movement stall";
         }
 
-        if (press && !held) run.push_back({step, 1});
-        else if (press && !run.empty()) run.back().length = step - run.back().start + 1;
+        // Always release briefly after a mode portal so an input learned for the
+        // previous mode cannot carry through the transition (notably cube -> ship).
+        if (step <= modeSwitchReleaseUntil) {
+            press = false;
+            doing = "settling after mode portal";
+        }
+
+        if (press && !held) run.push_back({step, 1, effectiveMode});
+        else if (press && !run.empty() && run.back().mode == effectiveMode)
+            run.back().length = step - run.back().start + 1;
+        else if (press) run.push_back({step, 1, effectiveMode});
         held = press;
         return press;
     }
@@ -475,7 +640,7 @@ public:
             clearRetryCandidate();
         } else {
             ++stuck;
-            // No identical-candidate retry is scheduled in 6.6.0. Legacy retry
+            // No identical-candidate retry is scheduled in 6.7.0. Legacy retry
             // fields remain readable only for compatibility with 6.5.0 saves.
             clearRetryCandidate();
         }
@@ -510,6 +675,10 @@ public:
         out << "GDAI66 1 " << candidateStart << ' ' << candidateLength << ' '
             << candidateMode << ' ' << stallEvents << '\n';
         writePresses(released);
+        out << "GDAI67 1 " << savedBest.size();
+        for (auto const& p : savedBest) out << ' ' << p.mode;
+        out << ' ' << frontierMode << ' ' << modeSwitchEventsCount << ' '
+            << frontierTargetMode << '\n';
     }
 
     bool read(std::istream& in) {
@@ -596,8 +765,25 @@ public:
             }
             candidateStart = std::max(0, candidateStart);
             candidateLength = std::clamp(candidateLength, 0, 100000);
-            candidateMode = std::clamp(candidateMode, 0, 5);
+            candidateMode = std::clamp(candidateMode, 0, 6);
             stallEvents = std::max(0, stallEvents);
+        }
+        std::string modeMagic;
+        int modeVersion = 0;
+        if (in >> modeMagic && modeMagic == "GDAI67" && in >> modeVersion && modeVersion == 1) {
+            size_t modeCount = 0;
+            if (!(in >> modeCount) || modeCount > 100000) { clear(); return false; }
+            for (size_t i = 0; i < modeCount; ++i) {
+                int value = -1;
+                if (!(in >> value)) { clear(); return false; }
+                if (i < best.size()) best[i].mode = std::clamp(value, -1, MODE_COUNT - 1);
+            }
+            if (!(in >> frontierMode >> modeSwitchEventsCount >> frontierTargetMode)) {
+                clear(); return false;
+            }
+            frontierMode = std::clamp(frontierMode, 0, MODE_COUNT - 1);
+            modeSwitchEventsCount = std::max(0, modeSwitchEventsCount);
+            frontierTargetMode = std::clamp(frontierTargetMode, -1, MODE_COUNT - 1);
         }
         return true;
     }
@@ -634,6 +820,12 @@ private:
     int frontierTargetKind = -1;
     int attemptTargetStep = -1;
     int attemptTargetKind = -1;
+    int attemptTargetMode = -1;
+    int frontierTargetMode = -1;
+    int frontierMode = Cube;
+    int lastControlMode = -1;
+    int modeSwitchReleaseUntil = -1;
+    int modeSwitchEventsCount = 0;
     int previousSampleStep = -1;
     float previousSampleX = 0.f;
     float estimatedSpeedPerTick = 0.f;
@@ -647,6 +839,7 @@ private:
     bool watching = false, held = false, choice = false;
     int brainHoldTicks = 0, brainReleaseTicks = 0;
     bool lastBrainWasFlying = false;
+    int lastBrainMode = Cube;
 
     void clearRetryCandidate() {
         retryBest.clear();
@@ -657,7 +850,7 @@ private:
     }
 
     void snapshotCandidate() {
-        // Kept as a compatibility hook for old call sites/save fields. 6.6.0
+        // Kept as a compatibility hook for old call sites/save fields. 6.7.0
         // deliberately does not replay an identical candidate on the next run.
         clearRetryCandidate();
     }
@@ -666,15 +859,17 @@ private:
         return std::uniform_int_distribution<int>(a, std::max(a, b))(rng);
     }
 
-    bool forcing(int step) const {
+    bool forcing(int step, int mode) const {
         for (auto const& f : forced)
-            if (step >= f.start && step < f.start + f.length) return true;
+            if ((f.mode < 0 || f.mode == mode)
+                && step >= f.start && step < f.start + f.length) return true;
         return false;
     }
 
-    bool releasing(int step) const {
+    bool releasing(int step, int mode) const {
         for (auto const& r : released)
-            if (step >= r.start && step < r.start + r.length) return true;
+            if ((r.mode < 0 || r.mode == mode)
+                && step >= r.start && step < r.start + r.length) return true;
         return false;
     }
 
@@ -739,6 +934,13 @@ private:
             mix(static_cast<uint64_t>(p.start));
             mix(static_cast<uint64_t>(p.length));
         }
+        auto mixModes = [&](std::vector<Press> const& list) {
+            mix(static_cast<uint64_t>(list.size()));
+            for (auto const& p : list) mix(static_cast<uint64_t>(p.mode + 2));
+        };
+        mixModes(candidate);
+        mixModes(pressWindows);
+        mixModes(releaseWindows);
         return hash;
     }
 
@@ -762,6 +964,7 @@ private:
                 if (proposed <= step + 480) {
                     attemptTargetStep = proposed;
                     attemptTargetKind = target.kind;
+                    attemptTargetMode = s.modeId();
                 }
             }
         }
@@ -770,17 +973,20 @@ private:
         if (attemptTargetStep >= anchorStep) {
             frontierTargetStep = attemptTargetStep;
             frontierTargetKind = attemptTargetKind;
+            frontierTargetMode = attemptTargetMode;
         }
         if (frontierTargetStep >= 0 && step > frontierTargetStep + 48) {
             frontierTargetStep = -1;
             frontierTargetKind = -1;
+            frontierTargetMode = -1;
         }
     }
 
-    int nearestAction(int target, int maxDistance) const {
+    int nearestAction(int target, int maxDistance, int mode) const {
         int bestIndex = -1;
         int bestDistance = maxDistance + 1;
         for (int i = 0; i < static_cast<int>(best.size()); ++i) {
+            if (best[i].mode >= 0 && mode >= 0 && best[i].mode != mode) continue;
             int center = best[i].start + best[i].length / 2;
             if (center < anchorStep) continue;
             int d = std::abs(center - target);
@@ -793,7 +999,7 @@ private:
     }
 
     void proposeCandidate() {
-        // 6.6.0: every death produces a genuinely different effective control
+        // 6.7.0: every death produces a genuinely different effective control
         // schedule. First split existing long holds with an explicit release;
         // otherwise inject a timed tap around the last known failure point.
         static constexpr int offsets[] = {
@@ -807,10 +1013,12 @@ private:
         };
 
         int target = frontierTargetStep >= anchorStep
+            && (frontierTargetMode < 0 || frontierTargetMode == frontierMode)
             ? frontierTargetStep
             : std::max(anchorStep, bestStep - 24);
         int ordinal = experiments;
-        int action = nearestAction(target, 480);
+        int controlMode = std::clamp(frontierMode, 0, MODE_COUNT - 1);
+        int action = nearestAction(target, 480, controlMode);
         int phase = std::max(0, stuck - 1);
         bool hasHoldAtTarget = false;
         int coveringIndex = -1;
@@ -827,6 +1035,7 @@ private:
         // on a narrow offset sweep. If a long hold covers the frontier, mode 0
         // cuts a release gap into it immediately.
         int mode = ordinal % 5;
+        bool continuousFlight = controlMode == Ship || controlMode == Wave || controlMode == Swing;
         const std::vector<Press> baselineBest = best;
         std::vector<Press> candidate = baselineBest;
         std::vector<Press> onWindows;
@@ -848,20 +1057,71 @@ private:
             changedLength = durations[(ordinal * 7 + attempt * 5) % static_cast<int>(std::size(durations))];
             int thisMode = (mode + attempt / 3) % 5;
 
+            // Ship/wave/swing use continuous vertical steering, not cube-style
+            // taps. Test a genuine hold -> release -> hold control cycle, with
+            // mode-specific durations broad enough to change the flight path.
+            if (continuousFlight) {
+                int holdLength = 12, gapLength = 12, secondLength = 12;
+                if (controlMode == Ship) {
+                    static constexpr int shipHolds[] = {8, 12, 18, 24, 32, 44, 60, 80, 104, 132, 160, 192};
+                    static constexpr int shipGaps[] = {6, 10, 14, 20, 28, 36, 48, 64, 80, 96, 120, 144};
+                    holdLength = shipHolds[(ordinal + attempt * 3) % std::size(shipHolds)];
+                    gapLength = shipGaps[(ordinal * 5 + attempt * 7) % std::size(shipGaps)];
+                    secondLength = shipHolds[(ordinal * 3 + attempt * 5 + 2) % std::size(shipHolds)];
+                } else if (controlMode == Wave) {
+                    static constexpr int waveHolds[] = {1, 2, 3, 4, 6, 8, 10, 12, 16, 20, 24, 32};
+                    static constexpr int waveGaps[] = {1, 2, 3, 4, 6, 8, 10, 12, 16, 20, 24};
+                    holdLength = waveHolds[(ordinal + attempt * 3) % std::size(waveHolds)];
+                    gapLength = waveGaps[(ordinal * 5 + attempt * 7) % std::size(waveGaps)];
+                    secondLength = waveHolds[(ordinal * 3 + attempt * 5 + 2) % std::size(waveHolds)];
+                } else {
+                    static constexpr int swingHolds[] = {4, 8, 12, 18, 24, 32, 44, 56, 72, 88, 112, 144};
+                    static constexpr int swingGaps[] = {4, 8, 12, 16, 24, 32, 40, 56, 72, 96};
+                    holdLength = swingHolds[(ordinal + attempt * 3) % std::size(swingHolds)];
+                    gapLength = swingGaps[(ordinal * 5 + attempt * 7) % std::size(swingGaps)];
+                    secondLength = swingHolds[(ordinal * 3 + attempt * 5 + 2) % std::size(swingHolds)];
+                }
+                // Keep the hold and release gap inside the portion of the
+                // level that can actually be replayed before the known death
+                // frontier. Previously a long hold could place its release
+                // *after* bestStep, making the new candidate effectively
+                // identical to the old continuous thrust for the entire run.
+                // Fit the first hold + release into the available interval,
+                // shortening them only when the checkpoint window is small.
+                int available = std::max(2, bestStep - anchorStep - 1);
+                if (holdLength + gapLength > available) {
+                    int holdBudget = std::max(1, available / 2);
+                    holdLength = std::min(holdLength, holdBudget);
+                    gapLength = std::min(gapLength, std::max(1, available - holdLength));
+                }
+                int maxStart = std::max(anchorStep, bestStep - holdLength - gapLength - 1);
+                changedStart = std::clamp(target + d, anchorStep, maxStart);
+                // Always ensure the release begins and ends before the
+                // currently-known failure point. That makes every experiment
+                // produce a real press->release transition during this attempt.
+                if (changedStart + holdLength + gapLength > bestStep - 1)
+                    gapLength = std::max(1, bestStep - changedStart - holdLength - 1);
+                onWindows.push_back({changedStart, holdLength, controlMode});
+                offWindows.push_back({changedStart + holdLength, gapLength, controlMode});
+                onWindows.push_back({changedStart + holdLength + gapLength, secondLength, controlMode});
+                candidateStart = changedStart;
+                candidateLength = holdLength;
+                candidateMode = 6;
+            }
             // If an existing hold covers the target, prefer a release-gap
             // mutation. That changes the actual button state even if adding a
             // new press would simply merge into the old long hold.
-            if ((hasHoldAtTarget || (coveringIndex >= 0 && attempt % 3 == 0))
+            else if ((hasHoldAtTarget || (coveringIndex >= 0 && attempt % 3 == 0))
                 && (thisMode == 0 || thisMode == 3 || attempt == 0)) {
                 auto const& hold = baselineBest[coveringIndex];
                 int gapStart = std::clamp(changedStart, hold.start + 1,
                     std::max(hold.start + 1, hold.start + hold.length - 2));
                 int maxGap = std::max(2, std::min(48, hold.start + hold.length - gapStart));
                 int gap = std::clamp(6 + ((ordinal * 7 + attempt * 11) % maxGap), 2, maxGap);
-                offWindows.push_back({gapStart, gap});
+                offWindows.push_back({gapStart, gap, controlMode});
                 if (thisMode == 3 || ordinal % 2 == 1) {
                     int tapStart = gapStart + gap + 2 + (attempt % 11);
-                    onWindows.push_back({tapStart, std::clamp(changedLength, 1, 24)});
+                    onWindows.push_back({tapStart, std::clamp(changedLength, 1, 24), controlMode});
                 }
                 candidateStart = gapStart;
                 candidateLength = gap;
@@ -871,28 +1131,29 @@ private:
                 // press on top of it.
                 candidate[action].start = changedStart;
                 candidate[action].length = std::clamp(changedLength, 1, 240);
+                candidate[action].mode = controlMode;
                 candidateStart = changedStart;
                 candidateLength = candidate[action].length;
                 candidateMode = 1;
             } else if (thisMode == 2 || action < 0) {
                 // Insert a fresh tap when there is no useful prior input to edit.
-                onWindows.push_back({changedStart, std::clamp(changedLength, 1, 48)});
+                onWindows.push_back({changedStart, std::clamp(changedLength, 1, 48), controlMode});
                 candidateStart = changedStart;
                 candidateLength = onWindows.back().length;
                 candidateMode = 2;
             } else if (thisMode == 4 && action >= 0 && action < static_cast<int>(candidate.size())) {
                 // Remove the nearby action and test a different short pulse.
                 candidate.erase(candidate.begin() + action);
-                onWindows.push_back({changedStart, std::clamp(changedLength, 1, 24)});
+                onWindows.push_back({changedStart, std::clamp(changedLength, 1, 24), controlMode});
                 candidateStart = changedStart;
                 candidateLength = onWindows.back().length;
                 candidateMode = 3;
             } else {
                 // Paired pulses always contain a release gap. The second press
                 // is separately timed so rings/orbs are not treated as holds.
-                onWindows.push_back({changedStart, std::clamp(changedLength, 1, 12)});
+                onWindows.push_back({changedStart, std::clamp(changedLength, 1, 12), controlMode});
                 int second = changedStart + onWindows.back().length + 2 + (attempt % 17);
-                onWindows.push_back({second, std::clamp(2 + (attempt % 9), 1, 12)});
+                onWindows.push_back({second, std::clamp(2 + (attempt % 9), 1, 12), controlMode});
                 candidateStart = changedStart;
                 candidateLength = onWindows.front().length;
                 candidateMode = 4;
@@ -916,13 +1177,13 @@ private:
             int fallbackStart = std::max(anchorStep, target + pick(-360, 360));
             int fallbackLength = pick(2, 24);
             candidate = baselineBest;
-            onWindows = {{fallbackStart, fallbackLength}};
+            onWindows = {{fallbackStart, fallbackLength, controlMode}};
             offWindows.clear();
             uint64_t id = candidateFingerprint(candidate, onWindows, offWindows);
             for (int n = 0; n < 128 && (id == baseline || tried.contains(id)); ++n) {
                 fallbackStart = std::max(anchorStep, target + pick(-480, 480));
                 fallbackLength = pick(1, 48);
-                onWindows = {{fallbackStart, fallbackLength}};
+                onWindows = {{fallbackStart, fallbackLength, controlMode}};
                 id = candidateFingerprint(candidate, onWindows, offWindows);
                 ++duplicateCandidates;
             }

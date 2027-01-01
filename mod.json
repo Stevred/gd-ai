@@ -3,11 +3,11 @@
   "gd": {
     "win": "2.2091"
   },
-  "version": "v6.6.0",
+  "version": "v6.7.0",
   "id": "stevred.gd-ai",
   "name": "GD AI",
   "developer": "Stevred",
-  "description": "A Geometry Dash learner with unique per-attempt timing experiments, release-gap mutations, and movement-stall recovery.",
+  "description": "A mode-aware Geometry Dash learner with visual ship/wave steering, mode-specific timing experiments, per-mode memory, and a compact HUD.",
   "tags": [
     "gameplay",
     "offline",
@@ -17,7 +17,7 @@
     "show-info": {
       "type": "bool",
       "name": "Show AI info",
-      "description": "Show the attempt number, best percentage, current strategy, and checkpoint status.",
+      "description": "Show the AI status panel. Compact HUD keeps only mode, progress, next object, and experiment count visible.",
       "default": true
     },
     "show-marker": {
@@ -48,6 +48,12 @@
       "type": "bool",
       "name": "Anti-stall recovery",
       "description": "Detects sustained near-zero horizontal movement and temporarily tests a different pulse pattern to escape repeated input loops.",
+      "default": true
+    },
+    "compact-hud": {
+      "type": "bool",
+      "name": "Compact AI HUD",
+      "description": "ON: show a small three-line panel with only important information. OFF: show full learning diagnostics.",
       "default": true
     }
   }

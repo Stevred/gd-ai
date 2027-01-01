@@ -1,13 +1,32 @@
-# GD AI 6.6.0
+# GD AI 6.7.0
 
-GD AI learns Geometry Dash levels by replaying candidate input sequences and testing alternatives when progress stops. Version 6.6 prevents the same failed control schedule from looping forever. It hashes the actual press/release timeline, inserts genuine button-up gaps inside long holds, varies timing on every new attempt, uses percentage-based progress instead of elapsed ticks alone, and adds recovery pulses when horizontal progress stalls.
+GD AI learns Geometry Dash through repeated attempts, visual object sensing, and different control strategies for each player mode. Version 6.7 adds explicit cube/ship/ball/UFO/wave/robot/spider/swing recognition, vertical-velocity sensing, safe-lane visual steering for ship and wave, and hold-release-hold timing experiments for continuous flight modes.
 
-Mod settings:
-- **Use Practice Mode checkpoints:** ON enables classic Practice Mode checkpoints near the learned frontier; OFF disables Practice Mode for the AI session and retries from the beginning. The user's previous Practice Mode state is restored when the AI is turned off or the level is quit.
-- **Object-aware timing targets:** includes interactive objects as timing cues, not only obstacles.
-- **Adaptive hold experiments:** progressively tests longer holds while preventing an unexplored section from holding forever.
-- **Anti-stall recovery:** ON detects sustained near-zero horizontal movement and temporarily tests a different two-pulse pattern. Turn it off to disable this override.
+## Key behavior
 
-The HUD reports the nearest tracked object and estimated arrival in AI ticks, experiment count, duplicate proposals skipped, the current candidate timing, release gaps, and stall recoveries. The per-level save keeps the established `.v3.txt` filenames and appends a `GDAI66` extension after the `GDAI65` compatibility block. Shared neural memory remains in `brain6.txt`. Failed candidates are not blindly retried; every new attempt proposes a different effective control timeline.
+- **Mode-specific memory:** every learned press interval is tagged with the mode in which it was learned. A cube jump cannot silently become a ship thrust after a portal.
+- **Portal transition reset:** the AI releases briefly after a mode change, then uses the new mode's controls.
+- **Visual flight steering:** ship and wave use the upcoming hazard/block columns to estimate a safer vertical lane, with vertical velocity used to avoid overshooting.
+- **Mode-specific experiments:** ship/swing test longer thrust and release cycles; wave tests shorter direction reversals; UFO, ball, and spider use brief edge-like presses; robot and cube retain variable-height jump learning.
+- **Brain migration:** the old `brain6.txt` remains untouched. Its compatible weights and lessons are imported into the expanded `brain7.txt` format, which adds mode and vertical-velocity inputs.
+- **Compact HUD:** enabled by default; shows mode, best progress, attempt, speed, current hold/release state, next object, experiment count, and stall count. Disable it in Geode settings for full diagnostics.
+- Existing per-level `.v3.txt` filenames remain in use. A `GDAI67` extension stores the mode tags for saved press intervals.
 
-Target: Windows, Geometry Dash 2.2091, Geode SDK 6.2.1. The source project requires the Geode SDK to produce the installable `.geode` package.
+## Settings
+
+- **Compact AI HUD:** ON for a small three-line panel; OFF for detailed diagnostics.
+- **Use Practice Mode checkpoints:** ON enables classic checkpoints near the learned frontier; OFF forces full-start attempts. Platformer levels continue to use full-start learning.
+- **Object-aware timing targets:** use blocks, hazards, pads, rings, and dash rings as timing references.
+- **Adaptive hold experiments:** increase exploratory hold lengths while forcing mode-specific release windows.
+- **Anti-stall recovery:** try alternate input pulses when horizontal movement remains nearly zero.
+
+## Build and tests
+
+Target: Windows, Geometry Dash 2.2091, Geode SDK 6.2.1. Build with the Geode SDK configured and run `geode build`. The standalone search tests do not require the SDK:
+
+```sh
+g++ -std=c++23 -O2 -Wall -Wextra -Wpedantic tests/search_tests.cpp -o gdai-search-tests
+./gdai-search-tests
+```
+
+This ZIP is a source project; an installable `.geode` file must be produced by the Geode build environment.

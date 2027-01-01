@@ -273,6 +273,163 @@ static void testSaveDuringExperimentKeepsAcceptedPath() {
     assert(restored.best[0].length == 100);
 }
 
+static void testModeFeaturesAndVisualFlightHints() {
+    Sight ship;
+    ship.setMotion(Ship, 7.f);
+    assert(ship.modeId() == Ship);
+    assert(ship.v[MODE_FEATURE_BASE + Ship] == 1);
+    assert(ship.v[VELOCITY_FEATURE_BASE + 3] == 1);
+
+    Sight wave;
+    wave.setMotion(Wave, -8.f);
+    assert(wave.modeId() == Wave);
+    assert(wave.v[MODE_FEATURE_BASE + Wave] == 1);
+    assert(wave.v[VELOCITY_FEATURE_BASE] == 1);
+
+    // When the forward lane is blocked above, the visual controller chooses
+    // downward release; when it is blocked below, it chooses upward thrust.
+    Sight blockedAbove;
+    blockedAbove.setMotion(Ship, 0.f);
+    blockedAbove.add(20.f, 75.f, 1);
+    blockedAbove.add(20.f, 45.f, 1);
+    blockedAbove.add(20.f, 15.f, 1);
+    assert(blockedAbove.flightHint() == -1);
+
+    Sight blockedBelow;
+    blockedBelow.setMotion(Ship, 0.f);
+    blockedBelow.add(20.f, -105.f, 1);
+    blockedBelow.add(20.f, -75.f, 1);
+    blockedBelow.add(20.f, -45.f, 1);
+    assert(blockedBelow.flightHint() == 1);
+}
+
+static void testShipVisualHintDrivesActualInput() {
+    Brain brain;
+    std::fill(brain.w.begin(), brain.w.end(), 0.f);
+
+    Search climb;
+    climb.begin(false);
+    bool thrust = climb.down(0, brain, [] {
+        Sight s;
+        s.setMotion(Ship, 0.f);
+        s.worldX = 0.f;
+        s.add(20.f, -105.f, 1);
+        s.add(20.f, -75.f, 1);
+        s.add(20.f, -45.f, 1);
+        return s;
+    }, true, true, false, Ship);
+    assert(thrust);
+
+    Search descend;
+    descend.begin(false);
+    bool release = descend.down(0, brain, [] {
+        Sight s;
+        s.setMotion(Ship, 0.f);
+        s.worldX = 0.f;
+        s.add(20.f, 75.f, 1);
+        s.add(20.f, 45.f, 1);
+        s.add(20.f, 15.f, 1);
+        return s;
+    }, true, true, false, Ship);
+    assert(!release);
+}
+
+static void testLegacyBrainMigration() {
+    std::stringstream legacy;
+    constexpr size_t oldWeightCount = (LEGACY_INPUTS + 2) * HIDDEN + 1;
+    for (size_t i = 0; i < oldWeightCount; ++i) legacy << 0.01f << ' ';
+    legacy << "\n1 " << CELLS << " " << CELLS + 2 << " -1\n";
+
+    Brain migrated;
+    migrated.readLegacy(legacy);
+    assert(migrated.w.size() == static_cast<size_t>((INPUTS + 2) * HIDDEN + 1));
+    assert(std::abs(migrated.w[0] - 0.01f) < 0.0001f);
+    assert(std::abs(migrated.w[LEGACY_INPUTS + 1] - 0.01f) < 0.0001f);
+    assert(migrated.size() == 1);
+    Sight learned;
+    learned.v[CELLS] = 1;
+    assert(std::isfinite(migrated.think(learned)));
+}
+
+static void testShipCandidateUsesHoldReleaseHoldCycles() {
+    Brain brain;
+    Search search;
+    search.best = {{100, 500, Ship}};
+    search.bestStep = 560;
+    search.setRandomSeed(6147);
+    search.begin(false);
+    for (int step = 0; step <= 560; ++step) {
+        search.down(step, brain, [step] {
+            Sight s;
+            s.setMotion(Ship, 0.f);
+            s.worldX = static_cast<float>(step) * 2.f;
+            return s;
+        }, true, true, false, Ship);
+    }
+    search.end(560, false, brain, -1.f, -1.f, 0);
+
+    std::set<std::vector<bool>> shipSchedules;
+    for (int attempt = 0; attempt < 8; ++attempt) {
+        search.begin(false);
+        assert(search.currentControlMode() == Ship);
+        assert(search.lastCandidateMode() == 6);
+        assert(search.releaseGapCount() >= 1);
+        assert(search.lastCandidateLength() >= 8);
+        std::vector<bool> trace;
+        trace.reserve(561);
+        for (int step = 0; step <= 560; ++step) {
+            bool down = search.down(step, brain, [step] {
+                Sight s;
+                s.setMotion(Ship, 0.f);
+                s.worldX = static_cast<float>(step) * 2.f;
+                return s;
+            }, true, true, false, Ship);
+            trace.push_back(down);
+        }
+        // The release gap must be reached before the known death frontier;
+        // a different candidate label is not enough if the ship never executes it.
+        bool sawRelease = false;
+        bool sawRepress = false;
+        for (size_t tick = 101; tick < trace.size(); ++tick) {
+            if (trace[tick - 1] && !trace[tick]) sawRelease = true;
+            if (sawRelease && !trace[tick - 1] && trace[tick]) sawRepress = true;
+        }
+        assert(sawRelease);
+        assert(sawRepress);
+        assert(shipSchedules.insert(std::move(trace)).second);
+        search.end(560, false, brain, -1.f, -1.f, 0);
+    }
+    assert(shipSchedules.size() == 8);
+}
+
+static void testModePortalBreaksLegacyHold() {
+    Brain brain;
+    Search search;
+    search.best = {{0, 40, -1}};
+    search.bestStep = 40;
+    search.begin(false);
+    auto sense = [] { return Sight{}; };
+    assert(search.down(0, brain, sense, false, false, false, Cube));
+    assert(!search.down(1, brain, sense, false, false, false, Ship));
+    assert(!search.down(4, brain, sense, false, false, false, Ship));
+    assert(search.modeSwitchEvents() == 1);
+}
+
+static void testModeTaggedSaveRoundTrip() {
+    Search a;
+    a.best = {{10, 4, Ship}, {30, 8, Wave}};
+    a.bestStep = 40;
+    a.setRandomSeed(22);
+    a.begin(false);
+    std::stringstream data;
+    a.write(data);
+    Search b;
+    assert(b.read(data));
+    assert(b.best.size() == 2);
+    assert(b.best[0].mode == Ship);
+    assert(b.best[1].mode == Wave);
+}
+
 int main() {
     testNearestTarget();
     testBrainPersistence();
@@ -286,5 +443,11 @@ int main() {
     testSixSixReleasePersistence();
     testTinyPixelCreepDoesNotResetStuckCounter();
     testSaveDuringExperimentKeepsAcceptedPath();
+    testModeFeaturesAndVisualFlightHints();
+    testShipVisualHintDrivesActualInput();
+    testLegacyBrainMigration();
+    testShipCandidateUsesHoldReleaseHoldCycles();
+    testModePortalBreaksLegacyHold();
+    testModeTaggedSaveRoundTrip();
     return 0;
 }
