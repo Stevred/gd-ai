@@ -1,4 +1,4 @@
-// GD AI 6.1.0 learning engine.
+// GD AI 6.5.0 learning engine.
 // A level is learned as a sequence of button intervals. When progress stalls,
 // the search concentrates on the last known hazard instead of blindly changing
 // a random point in the whole run.
@@ -44,19 +44,44 @@ struct Sight {
     bool ground() const { return v[CELLS] != 0; }
     bool flying() const { return v[CELLS + 2] != 0; }
 
-    // Distance to the nearest obstacle in game units. Solid blocks matter just
-    // as much as spikes for timing: a block can kill the player even though it
-    // is not classified by Geometry Dash as a Hazard object.
-    float nearestHazardDx() const {
-        int nearest = GRID_W;
-        for (int row = 0; row < GRID_H; ++row) {
-            for (int col = 0; col < GRID_W; ++col) {
+    struct Target {
+        float dx = -1.f;
+        int kind = -1;
+    };
+
+    // Find the closest gameplay object in the visible grid. The first seven
+    // classes are useful timing targets: solids/hazards and objects that react
+    // to player input (pads, rings, and dash rings). Portals are observed by the
+    // neural input but are not treated as click targets because they activate
+    // on contact without a jump press.
+    Target nearestTarget(bool includeInteractive = true) const {
+        int nearestCol = GRID_W;
+        int nearestKind = -1;
+        int nearestPriority = 100;
+        int maxKind = includeInteractive ? 7 : 2;
+        for (int col = 0; col < GRID_W; ++col) {
+            for (int row = 0; row < GRID_H; ++row) {
                 int base = (row * GRID_W + col) * OBJECT_KINDS;
-                if (v[base] || v[base + 1])
-                    nearest = std::min(nearest, col);
+                for (int kind = 0; kind < maxKind; ++kind) {
+                    if (!v[base + kind]) continue;
+                    int priority = kind <= 1 ? kind : 10 + kind;
+                    if (col < nearestCol || (col == nearestCol && priority < nearestPriority)) {
+                        nearestCol = col;
+                        nearestKind = kind;
+                        nearestPriority = priority;
+                    }
+                }
             }
+            if (nearestCol == col) break;
         }
-        return nearest == GRID_W ? -1.f : std::max(0.f, nearest * 20.f - 2.f);
+        if (nearestKind < 0) return {};
+        return {std::max(0.f, nearestCol * 20.f - 2.f), nearestKind};
+    }
+
+    // Compatibility helper used by older tests/tools: only lethal or solid
+    // geometry is considered an obstacle.
+    float nearestHazardDx() const {
+        return nearestTarget(false).dx;
     }
 };
 
@@ -161,7 +186,7 @@ struct Brain {
 
     void read(std::istream& in) {
         for (auto& x : w) {
-            if (!(in >> x)) {
+            if (!(in >> x) || !std::isfinite(x) || std::abs(x) > 1000.f) {
                 *this = Brain();
                 teachSpikes();
                 return;
@@ -170,8 +195,12 @@ struct Brain {
         int press, i;
         while (in >> press) {
             Sight s;
-            while (in >> i && i >= 0)
+            bool terminated = false;
+            while (in >> i) {
+                if (i < 0) { terminated = true; break; }
                 if (i < INPUTS) s.v[i] = 1;
+            }
+            if (!terminated) break; // ignore a truncated final lesson
             remember(s, press != 0);
         }
     }
@@ -193,6 +222,13 @@ public:
 
     void setAnchor(int step) { anchorStep = std::max(0, step); }
     int getAnchor() const { return anchorStep; }
+    int targetStep() const { return frontierTargetStep; }
+    int targetKind() const { return frontierTargetKind; }
+    int targetInTicks(int currentStep) const {
+        return frontierTargetStep < 0 ? -1 : frontierTargetStep - currentStep;
+    }
+    int experimentCount() const { return experiments; }
+    int duplicateCount() const { return duplicateCandidates; }
 
     void begin(bool watch) {
         if (!original.empty()) best = original;
@@ -203,9 +239,11 @@ public:
         held = choice = false;
         forced.clear();
         cut = std::numeric_limits<int>::max();
-        attemptHazardTarget = -1;
+        attemptTargetStep = -1;
+        attemptTargetKind = -1;
         previousSampleStep = -1;
         previousSampleX = 0.f;
+        estimatedSpeedPerTick = 0.f;
         brainHoldTicks = 0;
         brainReleaseTicks = 0;
         lastBrainWasFlying = false;
@@ -257,7 +295,8 @@ public:
     }
 
     template <class Sense>
-    bool down(int step, Brain& brain, Sense sense) {
+    bool down(int step, Brain& brain, Sense sense,
+              bool objectAwareTargets = true, bool adaptiveHolds = true) {
         bool press = false;
         // best is the complete, known input schedule up to bestStep. Earlier
         // versions stopped replaying that schedule at `cut` and asked the neural
@@ -282,13 +321,13 @@ public:
             }
             if (step % 4 == 0) {
                 Sight key = sense();
-                updateHazardEstimate(step, key);
+                updateTargetEstimate(step, key, objectAwareTargets);
                 seen.push_back({step, key, press});
             }
         } else {
             if (step % 4 == 0 && brainReleaseTicks == 0) {
                 Sight key = sense();
-                updateHazardEstimate(step, key);
+                updateTargetEstimate(step, key, objectAwareTargets);
                 jump = brain.think(key);
                 wait = 1.f - jump;
                 choice = jump > 0.5f;
@@ -323,11 +362,20 @@ public:
                     // sections. Flying modes need longer control windows than
                     // cube/robot-style modes; known, learned holds are untouched.
                     int maxHold = lastBrainWasFlying ? 180 : 48;
+                    if (adaptiveHolds) {
+                        // Each group of failed attempts expands the tested hold
+                        // window. This avoids both the old infinite hold and a
+                        // fixed short limit that could never learn long controls.
+                        int growth = std::min(stuck, 40) * 6;
+                        maxHold = std::min(lastBrainWasFlying ? 360 : 240,
+                            (lastBrainWasFlying ? 120 : 48) + growth);
+                    }
                     if (brainHoldTicks >= maxHold) {
                         press = false;
                         choice = false;
                         brainHoldTicks = 0;
-                        brainReleaseTicks = 4;
+                        brainReleaseTicks = adaptiveHolds
+                            ? 4 + std::min(stuck / 5, 8) : 4;
                         doing = "breaking a repeated hold";
                     }
                 } else {
@@ -351,16 +399,19 @@ public:
         if (watching) return false;
         bool better = completed
             ? (!beaten || run.size() < (original.empty() ? best : original).size())
-            : (!beaten && step > bestStep + 2);
+            : (!beaten && step > bestStep);
 
         // Every safely observed state is useful, including airborne cube states.
         for (auto const& s : seen) {
-            if (completed || s.step < step - 120)
+            // Only the final 24 physics ticks before a death are treated as
+            // ambiguous. The previous 120-tick exclusion threw away half a
+            // second of useful safe-state learning on every failed attempt.
+            if (completed || s.step < step - 24)
                 brain.remember(s.key, s.press, better);
         }
         // Spend more learning time on a section that has resisted repeated
         // attempts, with a firm cap to keep death/retry transitions responsive.
-        brain.study(std::clamp(4800 + stuck * 160, 4800, 12000));
+        brain.study(std::clamp(6000 + std::min(stuck, 50) * 240, 6000, 18000));
 
         if (!original.empty()) {
             best = original;
@@ -390,8 +441,21 @@ public:
         out << tried.size() << '\n';
         for (auto id : tried) out << id << '\n';
         out << stuck << '\n';
-        // Optional v6 tail; read() still accepts the original v5 layout.
-        out << anchorStep << ' ' << frontierHazardStep << '\n';
+        // Keep the historical two-integer tail readable, but reinterpret its
+        // second value as the current object target tick. The GDAI65 extension
+        // below is optional, so older save files remain valid.
+        out << anchorStep << ' ' << frontierTargetStep << '\n';
+        out << "GDAI65 1 " << experiments << ' ' << duplicateCandidates << ' '
+            << frontierTargetKind << ' ' << retryReady << ' ' << retriesLeft << ' '
+            << retryCut << ' ' << retryStart << ' ' << cut << '\n';
+        auto writePresses = [&](std::vector<Press> const& list) {
+            out << list.size() << '\n';
+            for (auto const& p : list) out << p.start << ' ' << p.length << '\n';
+        };
+        writePresses(retryBest);
+        writePresses(retryOriginal);
+        writePresses(retryForced);
+        out << "RNG\n" << rng << '\n';
     }
 
     bool read(std::istream& in) {
@@ -414,12 +478,47 @@ public:
             while (n-- > 0 && in >> id) tried.insert(id);
         }
         if (!(in >> stuck)) stuck = 0;
-        if (!(in >> anchorStep >> frontierHazardStep)) {
+        if (!(in >> anchorStep >> frontierTargetStep)) {
             anchorStep = 0;
-            frontierHazardStep = -1;
+            frontierTargetStep = -1;
+            in.clear();
         }
         anchorStep = std::max(0, anchorStep);
-        stuck = std::max(0, stuck);
+        stuck = std::clamp(stuck, 0, 100000);
+
+        std::string magic;
+        int extensionVersion = 0;
+        if (in >> magic && magic == "GDAI65" && in >> extensionVersion && extensionVersion == 1) {
+            int ready = 0;
+            if (!(in >> experiments >> duplicateCandidates >> frontierTargetKind
+                     >> ready >> retriesLeft >> retryCut >> retryStart >> cut)) {
+                clear();
+                return false;
+            }
+            auto readPresses = [&](std::vector<Press>& list) {
+                size_t count = 0;
+                if (!(in >> count) || count > 100000) return false;
+                list.resize(count);
+                for (auto& p : list) {
+                    if (!(in >> p.start >> p.length) || p.start < 0
+                        || p.length < 1 || p.length > 100000) return false;
+                }
+                return true;
+            };
+            if (!readPresses(retryBest) || !readPresses(retryOriginal) || !readPresses(retryForced)) {
+                clear();
+                return false;
+            }
+            retryReady = ready != 0;
+            retriesLeft = std::clamp(retriesLeft, 0, 2);
+            experiments = std::max(0, experiments);
+            duplicateCandidates = std::max(0, duplicateCandidates);
+            if (!retryReady || retriesLeft == 0) clearRetryCandidate();
+            std::string rngMarker;
+            if (in >> rngMarker && rngMarker == "RNG") {
+                if (!(in >> rng)) rng.seed(1);
+            }
+        }
         return true;
     }
 
@@ -450,10 +549,15 @@ private:
     bool retryReady = false;
     int cut = 0;
     int anchorStep = 0;
-    int frontierHazardStep = -1;
-    int attemptHazardTarget = -1;
+    int frontierTargetStep = -1;
+    int frontierTargetKind = -1;
+    int attemptTargetStep = -1;
+    int attemptTargetKind = -1;
     int previousSampleStep = -1;
     float previousSampleX = 0.f;
+    float estimatedSpeedPerTick = 0.f;
+    int experiments = 0;
+    int duplicateCandidates = 0;
     bool watching = false, held = false, choice = false;
     int brainHoldTicks = 0, brainReleaseTicks = 0;
     bool lastBrainWasFlying = false;
@@ -486,22 +590,99 @@ private:
         return false;
     }
 
-    void updateHazardEstimate(int step, Sight const& s) {
-        float dx = s.nearestHazardDx();
-        if (previousSampleStep >= 0 && step > previousSampleStep && dx >= 0.f) {
-            float speedPerTick = std::abs(s.worldX - previousSampleX) / static_cast<float>(step - previousSampleStep);
-            if (speedPerTick > 0.01f) {
-                int eta = static_cast<int>(std::lround(dx / speedPerTick));
-                int proposed = std::max(anchorStep, step + eta - 32);
-                // Prefer a hazard estimate close to the current frontier. Very distant
-                // hazards are kept as observations, not used to rewrite the whole path.
-                if (proposed <= step + 360) attemptHazardTarget = proposed;
+    uint64_t candidateFingerprint(int strategy, int start, int length,
+                                  int secondStart, int action) const {
+        std::vector<Press> candidate = best;
+        std::vector<Press> extras = forced;
+
+        if (strategy == 3) {
+            extras.push_back({start, std::max(4, length / 2)});
+            extras.push_back({secondStart, length});
+        } else if (strategy == 5 && action >= 0 && candidate.size() > 1) {
+            candidate.erase(candidate.begin() + action);
+        } else if ((strategy == 4 || strategy == 6) && action >= 0) {
+            candidate[action].start = start;
+            candidate[action].length = length;
+            if (strategy == 6) extras.push_back({secondStart, std::max(4, length / 2)});
+        } else if (strategy == 7) {
+            extras.push_back({start, 4});
+            extras.push_back({secondStart, 4});
+        } else if (strategy == 8 && action >= 0) {
+            candidate[action].length = std::max(4, candidate[action].length / 2);
+            extras.push_back({secondStart, 4});
+        } else if (action >= 0 && strategy <= 2) {
+            candidate[action].start = start;
+            candidate[action].length = length;
+        } else {
+            extras.push_back({start, length});
+        }
+
+        candidate.insert(candidate.end(), extras.begin(), extras.end());
+        std::sort(candidate.begin(), candidate.end(), [](Press const& a, Press const& b) {
+            if (a.start != b.start) return a.start < b.start;
+            return a.length < b.length;
+        });
+
+        // Adjacent/overlapping intervals create one continuous button hold, so
+        // normalize them before hashing to avoid counting equivalent schedules
+        // as different experiments.
+        std::vector<Press> normalized;
+        normalized.reserve(candidate.size());
+        for (auto const& p : candidate) {
+            if (p.length <= 0) continue;
+            if (!normalized.empty()
+                && p.start <= normalized.back().start + normalized.back().length) {
+                int end = std::max(normalized.back().start + normalized.back().length,
+                    p.start + p.length);
+                normalized.back().length = end - normalized.back().start;
+            } else {
+                normalized.push_back(p);
+            }
+        }
+
+        uint64_t hash = 0xCBF29CE484222325ULL;
+        auto mix = [&](uint64_t value) { hash = (hash ^ value) * 0x100000001B3ULL; };
+        mix(static_cast<uint64_t>(normalized.size()));
+        for (auto const& p : normalized) {
+            mix(static_cast<uint64_t>(p.start));
+            mix(static_cast<uint64_t>(p.length));
+        }
+        return hash;
+    }
+
+    void updateTargetEstimate(int step, Sight const& s, bool objectAware) {
+        auto target = s.nearestTarget(objectAware);
+        float dx = target.dx;
+        if (dx >= 0.f && previousSampleStep >= 0 && step > previousSampleStep) {
+            float measuredSpeed = std::abs(s.worldX - previousSampleX)
+                / static_cast<float>(step - previousSampleStep);
+            if (measuredSpeed > 0.01f) {
+                estimatedSpeedPerTick = estimatedSpeedPerTick <= 0.f
+                    ? measuredSpeed
+                    : estimatedSpeedPerTick * 0.65f + measuredSpeed * 0.35f;
+                int eta = static_cast<int>(std::lround(dx / estimatedSpeedPerTick));
+                // Hazards and blocks need an earlier decision; interactive pads
+                // and rings are generally activated much closer to contact.
+                int lead = target.kind <= 1 ? 28
+                    : target.kind <= 3 ? 18
+                    : target.kind == 6 ? 14 : 8;
+                int proposed = std::max(step, step + eta - lead);
+                if (proposed <= step + 480) {
+                    attemptTargetStep = proposed;
+                    attemptTargetKind = target.kind;
+                }
             }
         }
         previousSampleStep = step;
         previousSampleX = s.worldX;
-        if (attemptHazardTarget >= anchorStep)
-            frontierHazardStep = attemptHazardTarget;
+        if (attemptTargetStep >= anchorStep) {
+            frontierTargetStep = attemptTargetStep;
+            frontierTargetKind = attemptTargetKind;
+        }
+        if (frontierTargetStep >= 0 && step > frontierTargetStep + 48) {
+            frontierTargetStep = -1;
+            frontierTargetKind = -1;
+        }
     }
 
     int nearestAction(int target, int maxDistance) const {
@@ -520,19 +701,22 @@ private:
     }
 
     void proposeCandidate() {
-        // Resolve a fine-to-wide timing sweep around the last hazard estimate.
-        // The early offsets are close together; later sweeps widen the window.
+        // First sweep timings in small increments, then broaden the search and
+        // rotate through structurally different path experiments.
         static constexpr int offsets[] = {
             0, -2, 2, -4, 4, -6, 6, -8, 8, -12, 12,
             -16, 16, -24, 24, -32, 32, -48, 48, -64, 64,
             -80, 80, -96, 96, -120, 120, -144, 144
         };
-        static constexpr int lengths[] = {4, 8, 12, 16, 20, 24, 32, 40, 48, 64, 80, 96, 120, 160, 192, 240};
+        static constexpr int lengths[] = {
+            4, 8, 12, 16, 20, 24, 32, 40, 48, 64, 80, 96,
+            120, 160, 192, 240
+        };
 
-        int target = frontierHazardStep >= anchorStep
-            ? frontierHazardStep
+        int target = frontierTargetStep >= anchorStep
+            ? frontierTargetStep
             : std::max(anchorStep, bestStep - 36);
-        int phase = stuck - 1;
+        int phase = std::max(0, stuck - 1);
         int strategy = 1;
         int proposedStart = target;
         int proposedLength = 12;
@@ -543,43 +727,71 @@ private:
             int scale = 1 + wave / 2;
             proposedStart = target + offsets[offsetIndex] * scale;
             proposedLength = lengths[(phase / 2) % static_cast<int>(std::size(lengths))];
-            technique = "hazard timing sweep";
+            technique = "fine-to-wide object timing";
         } else {
-            int group = (phase - 64) / 10;
-            strategy = 2 + group % 5;
-            technique = strategy == 2 ? "longer hold tests"
+            int group = (phase - 64) / 8;
+            strategy = 2 + group % 7; // longer, paired, move, remove, rewrite, pulse, release
+            technique = strategy == 2 ? "adaptive longer holds"
                 : strategy == 3 ? "two-input combinations"
-                : strategy == 4 ? "moving an earlier input"
+                : strategy == 4 ? "moving a previous input"
                 : strategy == 5 ? "removing a failed input"
-                : "rewriting the local path";
-            proposedStart = target + pick(-180, 90);
-            proposedLength = strategy == 2 ? pick(36, 180)
+                : strategy == 6 ? "rewriting the local path"
+                : strategy == 7 ? "short pulse combinations"
+                : "shortening a held input";
+            proposedStart = target + pick(-180, 96);
+            proposedLength = strategy == 2 ? pick(48, 240)
                 : lengths[pick(0, static_cast<int>(std::size(lengths)) - 1)];
         }
 
-        proposedStart = std::clamp(proposedStart, anchorStep, std::max(anchorStep, bestStep + 120));
+        proposedStart = std::clamp(proposedStart, anchorStep,
+            std::max(anchorStep, bestStep + 180));
         int action = nearestAction(target, strategy >= 4 ? 420 : 220);
+        int spacing = pick(12, 48);
+        int secondStart = proposedStart + spacing;
 
-        // Record candidate identity, and nudge duplicate proposals outward so
-        // the search does not silently repeat a previously tested timing.
-        for (int retry = 0; retry < 80; ++retry) {
-            uint64_t id = 0xCBF29CE484222325ULL;
-            auto mix = [&](uint64_t value) { id = (id ^ value) * 0x100000001B3ULL; };
-            mix(static_cast<uint64_t>(strategy));
-            mix(static_cast<uint64_t>(phase));
-            mix(static_cast<uint64_t>(proposedStart));
-            mix(static_cast<uint64_t>(proposedLength));
-            mix(static_cast<uint64_t>(action + 1));
-            if (tried.insert(id).second) break;
-            proposedStart = std::clamp(proposedStart + (retry % 2 ? 4 : -4), anchorStep,
-                std::max(anchorStep, bestStep + 120));
-            proposedLength = std::min(240, proposedLength + 4);
+        // Hash the normalized button schedule, not the attempt number or the
+        // generator phase. This catches semantically identical schedules even
+        // when they were produced by two different experiment strategies.
+        bool unique = false;
+        for (int retry = 0; retry < 128; ++retry) {
+            uint64_t id = candidateFingerprint(strategy, proposedStart, proposedLength,
+                secondStart, action);
+            if (tried.insert(id).second) {
+                unique = true;
+                break;
+            }
+            ++duplicateCandidates;
+            int delta = (retry / 2 + 1) * 2;
+            proposedStart = std::clamp(target + ((retry % 2) ? -delta : delta), anchorStep,
+                std::max(anchorStep, bestStep + 180));
+            proposedLength = lengths[(phase + retry + 1) % static_cast<int>(std::size(lengths))];
+            if (strategy == 2) proposedLength = std::max(48, proposedLength);
+            secondStart = proposedStart + spacing;
         }
+        if (!unique) {
+            // Some strategies (for example deleting the same one remaining
+            // press) cannot be made unique by shifting a parameter they do not
+            // use. Switch to a pulse pair at a fresh position instead.
+            strategy = 7;
+            technique = "alternate pulse route";
+            action = -1;
+            proposedLength = 4;
+            for (int retry = 0; retry < 256; ++retry) {
+                proposedStart = std::clamp(target + pick(-240, 180), anchorStep,
+                    std::max(anchorStep, bestStep + 180));
+                secondStart = proposedStart + pick(12, 72);
+                uint64_t id = candidateFingerprint(strategy, proposedStart,
+                    proposedLength, secondStart, action);
+                if (tried.insert(id).second) {
+                    unique = true;
+                    break;
+                }
+                ++duplicateCandidates;
+            }
+        }
+        ++experiments;
 
         if (strategy == 3) {
-            // Two presses are tested together for sections where one jump alone
-            // is insufficient (for example, closely spaced obstacles).
-            int secondStart = std::min(bestStep + 100, proposedStart + pick(18, 60));
             forced.push_back({proposedStart, std::max(4, proposedLength / 2)});
             forced.push_back({secondStart, proposedLength});
             cut = std::max(anchorStep, std::min(proposedStart, secondStart));
@@ -603,10 +815,31 @@ private:
             best[action].length = proposedLength;
             cut = std::max(anchorStep, std::min(oldStart, proposedStart) - 2);
             if (strategy == 6) {
-                int secondStart = std::min(bestStep + 100, proposedStart + pick(18, 60));
                 forced.push_back({secondStart, std::max(4, proposedLength / 2)});
                 cut = std::max(anchorStep, std::min(cut, secondStart));
             }
+            snapshotCandidate();
+            return;
+        }
+
+        if (strategy == 7) {
+            // Two taps with a genuine release gap are useful for orbs/rings and
+            // for modes where an uninterrupted hold is a poor control pattern.
+            forced.push_back({proposedStart, 4});
+            forced.push_back({secondStart, 4});
+            cut = std::max(anchorStep, proposedStart);
+            snapshotCandidate();
+            return;
+        }
+
+        if (strategy == 8 && action >= 0) {
+            original = best;
+            int oldStart = best[action].start;
+            best[action].length = std::max(4, best[action].length / 2);
+            // Use the candidate's new target tick for the follow-up tap so the
+            // second half of this experiment really changes when it is executed.
+            forced.push_back({secondStart, 4});
+            cut = std::max(anchorStep, oldStart - 2);
             snapshotCandidate();
             return;
         }

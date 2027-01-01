@@ -1,5 +1,17 @@
 # Changelog
 
+## 6.5.0
+- Fixed duplicate experiment detection: candidate IDs no longer include the attempt number, so repeated timing/hold proposals are genuinely skipped.
+- Added object-aware timing targets for blocks, hazards, jump pads, gravity pads, jump rings, special orbs, and dash rings.
+- Added a smoothed movement-speed estimate and object-specific lead times for hazards, pads, rings/orbs, and dash rings.
+- Added short pulse-pair experiments and shortened-hold-plus-tap experiments to explore release timing rather than only continuous jumps.
+- Added adaptive exploratory hold limits that grow after failures, with bounded release windows to prevent endless jump holds.
+- Count a one-tick improvement as progress, so small gains are no longer discarded.
+- Retain more safe observations before a death and increase training effort on stubborn sections.
+- Save experiment counters, the retry candidate, target object, and random generator state in a versioned per-level save extension. Existing `.v3.txt` files and `brain6.txt` remain in use.
+- Add target ETA, experiment count, and duplicate-skip count to the on-screen information panel.
+- Add settings for object-aware timing targets and adaptive hold experiments.
+
 ## 6.1.0
 - Fixed candidate replay: timing shifts, hold-length edits, and removed inputs are now executed from the saved candidate path instead of being bypassed by neural decisions after the edit point.
 - Treat solid blocks as obstacle targets alongside hazards, allowing the timing sweep to focus on blocks as well as spikes.

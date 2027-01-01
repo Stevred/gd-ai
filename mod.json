@@ -3,11 +3,11 @@
   "gd": {
     "win": "2.2091"
   },
-  "version": "v6.1.0",
+  "version": "v6.5.0",
   "id": "stevred.gd-ai",
   "name": "GD AI",
   "developer": "Stevred",
-  "description": "An adaptive Geometry Dash learner with executable timing search, bounded exploration, and optional Practice Mode checkpoint recovery.",
+  "description": "An adaptive Geometry Dash learner with object-aware timing targets, duplicate-free experiment search, adaptive hold testing, and persistent retry state.",
   "tags": [
     "gameplay",
     "offline",
@@ -30,6 +30,18 @@
       "type": "bool",
       "name": "Use Practice Mode checkpoints",
       "description": "ON: enable Practice Mode and place a checkpoint about 4 percentage points before the best progress. OFF: disable Practice Mode during learning and restart from the beginning after every death.",
+      "default": true
+    },
+    "object-aware-targets": {
+      "type": "bool",
+      "name": "Object-aware timing targets",
+      "description": "Use blocks, hazards, pads, rings, and dash rings to estimate when a new input should be tested. Turn off to target only blocks and hazards.",
+      "default": true
+    },
+    "adaptive-holds": {
+      "type": "bool",
+      "name": "Adaptive hold experiments",
+      "description": "Gradually tests longer input holds as attempts fail, while still forcing release periods so unexplored sections cannot hold forever.",
       "default": true
     }
   }

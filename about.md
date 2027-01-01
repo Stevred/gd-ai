@@ -1,9 +1,12 @@
-# GD AI 6.1.0
+# GD AI 6.5.0
 
-GD AI learns Geometry Dash paths through repeated test attempts. Version 6.1 fixes candidate replay so timing changes are executed, targets solid blocks as well as hazards, explores uncertain sections more actively, and prevents endless neural-network holds in unexplored areas.
+GD AI learns Geometry Dash levels by replaying candidate input sequences and testing alternatives when progress stops. Version 6.5 adds true duplicate-candidate filtering, object-aware timing estimates for blocks/hazards/pads/rings, adaptive hold experiments with enforced release windows, and persistent retry state.
 
-The **Use Practice Mode checkpoints** setting controls retries:
-- **ON:** classic levels use Practice Mode and a checkpoint near the last known frontier.
-- **OFF:** Practice Mode is disabled during learning and every death restarts from the beginning. The AI restores the Practice Mode state that was active before it started when switched off or when leaving the level.
+Mod settings:
+- **Use Practice Mode checkpoints:** ON enables classic Practice Mode checkpoints near the learned frontier; OFF disables Practice Mode for the AI session and retries from the beginning. The user's previous Practice Mode state is restored when the AI is turned off or the level is quit.
+- **Object-aware timing targets:** includes interactive objects as timing cues, not only obstacles.
+- **Adaptive hold experiments:** progressively tests longer holds while preventing an unexplored section from holding forever.
 
-The mod uses Geode SDK 6.2.1 and Geometry Dash 2.2091. Platformer levels use full-start learning because their checkpoint system is separate from classic-mode checkpoint tracking.
+The HUD reports the nearest tracked object and estimated arrival in AI ticks, experiment count, and duplicate proposals skipped. The per-level save keeps the established `.v3.txt` filenames and adds a compatible `GDAI65` extension. Shared neural memory remains in `brain6.txt`.
+
+Target: Windows, Geometry Dash 2.2091, Geode SDK 6.2.1. The source project requires the Geode SDK to produce the installable `.geode` package.

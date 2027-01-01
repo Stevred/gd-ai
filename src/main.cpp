@@ -1,4 +1,4 @@
-// GD AI: learns a level inside the game. The learning itself is in Search.hpp.
+// GD AI 6.5.0: object-aware learning with adaptive experiments. Search logic is in Search.hpp.
 #include <Geode/Geode.hpp>
 #include <Geode/modify/CCScheduler.hpp>
 #include <Geode/modify/GJBaseGameLayer.hpp>
@@ -37,6 +37,23 @@ namespace ai {
     std::string level;            // file that `search` belongs to
 
     bool on() { return mode != Mode::Off; }
+
+    const char* objectName(int kind) {
+        static constexpr char const* names[] = {
+            "block", "hazard", "jump pad", "gravity pad", "jump ring",
+            "special orb", "dash ring", "mode portal", "state portal", "trigger"
+        };
+        return kind >= 0 && kind < static_cast<int>(std::size(names))
+            ? names[kind] : "none";
+    }
+
+    std::string targetInfo() {
+        int kind = search.targetKind();
+        int ticks = search.targetInTicks(step);
+        if (kind < 0 || search.targetStep() < 0) return "none detected";
+        if (ticks < 0) return fmt::format("{} passed", objectName(kind));
+        return fmt::format("{} in {} ticks", objectName(kind), ticks);
+    }
 
     std::string nameOf(PlayLayer* pl) {
         int id = pl->m_level->m_levelID.value();
@@ -381,9 +398,9 @@ namespace ai {
         if (!show) return;
 
         static_cast<CCLabelBMFont*>(node->getChildByID("text"))->setString(fmt::format(
-            "Best {:.1f}%   Attempt {}   speed {}x\nI see: {}\nI'm {}\nTechnique: {}\nMemory: wait {:.0f}%, press {:.0f}%\nPractice checkpoint: {}\nLast: {}\n{} situations remembered",
-            bestPercent, attempts + 1, speed, sight, search.doing, search.technique,
-            search.wait * 100, search.jump * 100,
+            "Best {:.1f}%   Attempt {}   speed {}x\nI see: {}\nTarget: {}\nI'm {}\nTechnique: {}\nMemory: wait {:.0f}%, press {:.0f}%\nExperiments: {}   duplicate skips: {}\nPractice checkpoint: {}\nLast: {}\n{} situations remembered",
+            bestPercent, attempts + 1, speed, sight, targetInfo(), search.doing, search.technique,
+            search.wait * 100, search.jump * 100, search.experimentCount(), search.duplicateCount(),
             checkpointPlaced ? fmt::format("{:.1f}%", checkpointTargetPercent) : "off / not set",
             lesson, brain.size()).c_str());
         // keep the bar under the text, however many lines it has
@@ -432,7 +449,10 @@ class $modify(GJBaseGameLayer) {
                         ai::checkpointSamples.erase(ai::checkpointSamples.begin(), ai::checkpointSamples.begin() + 10000);
                 }
                 ai::maybePlaceCheckpoint(pl);
-                bool down = ai::search.down(ai::step, ai::brain, [&] { return ai::sense(m_player1); });
+                bool down = ai::search.down(
+                    ai::step, ai::brain, [&] { return ai::sense(m_player1); },
+                    Mod::get()->getSettingValue<bool>("object-aware-targets"),
+                    Mod::get()->getSettingValue<bool>("adaptive-holds"));
                 if (down != ai::held) { this->handleButton(down, 1, true); ai::held = down; }
                 ++ai::step;
             }
