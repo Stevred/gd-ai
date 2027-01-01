@@ -4,6 +4,7 @@
 #pragma once
 #include <algorithm>
 #include <array>
+#include <cmath>
 #include <cstdint>
 #include <istream>
 #include <ostream>
@@ -14,32 +15,91 @@
 
 namespace gdai {
 
-// A moment described twice: in detail, and roughly so it carries over to new places
-struct Key { uint64_t exact, rough; };
-
-struct Brain {
-    // per situation: waited and lived, waited and died, pressed and lived, pressed and died
-    std::unordered_map<uint64_t, std::array<uint32_t, 4>> table;
-    // uses the detailed memory once it has 3 tries, until then the rough one
-    float score(Key key, bool press) const {
-        auto it = table.find(key.exact);
-        if (it == table.end() || it->second[press * 2] + it->second[press * 2 + 1] < 3)
-            it = table.find(key.rough);
-        if (it == table.end()) return 0.5f;
-        float good = it->second[press * 2], bad = it->second[press * 2 + 1];
-        return (good + 1.f) / (good + bad + 2.f);
+// The layout as the AI sees it: 12 columns x 7 rows of blocks, hazards, pads/orbs, plus the player
+constexpr int CELLS = 12 * 7 * 3, INPUTS = CELLS + 6, HIDDEN = 24;
+struct Sight {
+    std::array<uint8_t, INPUTS> v{};
+    void add(float dx, float dy, int kind) {  // distance from the player, in game units
+        int col = static_cast<int>((dx + 10) / 20), row = static_cast<int>((dy + 105) / 30);
+        if (dx >= -10 && col < 12 && dy >= -105 && row >= 0 && row < 7) v[(row * 12 + col) * 3 + kind] = 1;
     }
-    void learn(Key key, bool press, bool lived) {
-        ++table[key.exact][press * 2 + !lived];
-        ++table[key.rough][press * 2 + !lived];
+    bool ground() const { return v[CELLS]; }
+    bool flying() const { return v[CELLS + 2]; }
+};
+
+// One small neural network shared by every level, and the moments it has studied
+struct Brain {
+    std::vector<float> w = std::vector<float>((INPUTS + 2) * HIDDEN + 1);
+    std::vector<Sight> lessons[2];  // 0: waited, 1: jumped
+    std::set<std::array<uint8_t, INPUTS>> known;
+    std::mt19937 rng{1};
+
+    Brain() { for (auto& x : w) x = std::uniform_real_distribution<float>(-0.1f, 0.1f)(rng); }
+    size_t size() const { return lessons[0].size() + lessons[1].size(); }
+
+    // chance of jumping; with a target it also learns from it
+    float think(Sight const& s, int target = -1) {
+        float h[HIDDEN], out = w.back();
+        for (int j = 0; j < HIDDEN; ++j) {
+            float* in = &w[j * (INPUTS + 2)];
+            float sum = in[INPUTS];
+            for (int i = 0; i < INPUTS; ++i) if (s.v[i]) sum += in[i];
+            h[j] = std::tanh(sum);
+            out += h[j] * in[INPUTS + 1];
+        }
+        float p = 1.f / (1.f + std::exp(-out));
+        if (target < 0) return p;
+        float step = 0.05f * (target - p);
+        w.back() += step;
+        for (int j = 0; j < HIDDEN; ++j) {
+            float* in = &w[j * (INPUTS + 2)];
+            float back = step * in[INPUTS + 1] * (1 - h[j] * h[j]);
+            in[INPUTS + 1] += step * h[j];
+            in[INPUTS] += back;
+            for (int i = 0; i < INPUTS; ++i) if (s.v[i]) in[i] += back;
+        }
+        return p;
+    }
+    void remember(Sight const& s, bool press) {
+        if (!known.insert(s.v).second) return;
+        auto& list = lessons[press];
+        if (list.size() < 3000) list.push_back(s);
+        else list[rng() % list.size()] = s;
+    }
+    void study(int times) {  // equal practice at jumping and waiting
+        for (int i = 0; i < times; ++i) {
+            auto& list = lessons[i & 1];
+            if (!list.empty()) think(list[rng() % list.size()], i & 1);
+        }
+    }
+    // what it is taught before it has played: jump when spikes are close
+    void teachSpikes() {
+        for (int spikes = 1; spikes <= 3; ++spikes)
+            for (int dx = 0; dx < 240; dx += 3) {
+                Sight s;
+                s.v[CELLS] = 1;
+                for (int i = 0; i < spikes; ++i) s.add(dx + 30.f * i, 0, 1);
+                remember(s, dx >= 45 - 5 * spikes && dx <= 105 - 15 * spikes);
+            }
+        study(30000);
     }
     void write(std::ostream& out) const {
-        for (auto const& [k, v] : table)
-            out << k << ' ' << v[0] << ' ' << v[1] << ' ' << v[2] << ' ' << v[3] << '\n';
+        for (float x : w) out << x << ' ';
+        for (int press = 0; press < 2; ++press)
+            for (auto const& s : lessons[press]) {
+                out << '\n' << press;
+                for (int i = 0; i < INPUTS; ++i) if (s.v[i]) out << ' ' << i;
+                out << " -1";
+            }
     }
     void read(std::istream& in) {
-        uint64_t k; std::array<uint32_t, 4> v;
-        while (in >> k >> v[0] >> v[1] >> v[2] >> v[3]) table[k] = v;
+        for (auto& x : w) in >> x;
+        int press, i;
+        while (in >> press) {
+            Sight s;
+            while (in >> i && i >= 0) if (i < INPUTS) s.v[i] = 1;
+            remember(s, press != 0);
+        }
     }
 };
 
@@ -73,8 +133,21 @@ public:
             else best[i].start = std::max(0, best[i].start + pick(-12, 12));
             return;
         }
-        // stuck: switch to another technique every 25 attempts
-        int kind = stuck < 30 ? 0 : 1 + (stuck - 30) / 25 % 5;
+        if (stuck == 0) {  // read the layout and play it on sight
+            cut = std::max(0, bestStep - 240);
+            technique = "sight reading";
+            return;
+        }
+        // first, every timing before the crash in order, short jumps then long holds
+        if (stuck < 200) {
+            int early = 3 + 3 * (stuck * 37 % 100);  // spread out, so tries look different
+            cut = std::max(0, bestStep - early);
+            forced.push_back({cut, stuck <= 100 ? 8 : 48});
+            technique = "trying every timing";
+            return;
+        }
+        // still stuck: switch to another technique every 25 attempts
+        int kind = (stuck - 200) / 25 % 6;
         char const* names[] = {"one new jump", "two new jumps", "long holds",
             "rethinking further back", "moving an old jump", "dropping an old jump"};
         technique = names[kind];
@@ -101,6 +174,10 @@ public:
                 } else skip = n;
                 id = id * 1000003 + n;
             }
+            // memory must not jump before the jump being tested
+            if (kind < 4)
+                for (int n = 0; n < static_cast<int>(forced.size()); ++n)
+                    cut = n ? std::min(cut, forced[n].start) : forced[n].start;
             for (auto const& p : forced) id = (id * 1000003 + p.start) * 1000003 + p.length;
             if (tried.insert(id).second) return;  // it failed before: pick something else
         }
@@ -109,7 +186,7 @@ public:
 
     // Should the button be down? `sense` describes the situation and is only called when needed.
     template <class Sense>
-    bool down(int step, Brain const& brain, Sense sense) {
+    bool down(int step, Brain& brain, Sense sense) {
         bool press = false;
         if (watching || beaten || step < cut) {
             doing = beaten ? "running the winning path" : "following my best path";
@@ -119,10 +196,10 @@ public:
             if (step % 4 == 0) seen.push_back({step, sense(), press});
         } else {
             if (step % 4 == 0) {
-                Key key = sense();
-                wait = brain.score(key, false);
-                jump = brain.score(key, true);
-                choice = jump > wait + 0.03f;
+                Sight key = sense();
+                jump = brain.think(key);
+                wait = 1 - jump;
+                choice = jump > 0.5f;
                 doing = choice ? "memory says jump" : "memory says wait";
                 // curious now and then, but not about things that clearly failed
                 if (pick(0, 99) == 0 && (choice ? wait : jump) > 0.2f) {
@@ -146,13 +223,11 @@ public:
 
     // Call when the attempt is over. Returns true if the path got better.
     bool end(int step, bool completed, Brain& brain) {
-        for (auto const& s : seen) {
-            bool died = !completed && s.step > step - 60;
-            // replayed moments were already learned, so only count new ground and crashes
-            bool unknown = !brain.table.count(s.key.exact);
-            if (died || completed || unknown || s.step >= std::min(cut, bestStep))
-                brain.learn(s.key, s.press, !died);
-        }
+        // keep what was survived; the last half second before a crash teaches nothing
+        for (auto const& s : seen)
+            if ((completed || s.step < step - 120) && (s.key.ground() || s.key.flying()))
+                brain.remember(s.key, s.press);
+        brain.study(600);
         bool better = completed ? (!beaten || run.size() < (original.empty() ? best : original).size()) : (!beaten && step > bestStep + 2);
         if (watching && !completed) beaten = false;
         if (!original.empty()) { best = original; original.clear(); }
@@ -193,7 +268,7 @@ public:
     }
 
 private:
-    struct Seen { int step; Key key; bool press; };
+    struct Seen { int step; Sight key; bool press; };
     std::vector<Press> run, original;
     std::vector<Seen> seen;
     std::set<uint64_t> tried;

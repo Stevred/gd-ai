@@ -50,10 +50,10 @@ namespace ai {
     void loadBrain() {
         if (brainLoaded) return;
         brainLoaded = true;
-        if (auto memory = geode::utils::file::readString(Mod::get()->getSaveDir() / "brain.txt")) {
+        if (auto memory = geode::utils::file::readString(Mod::get()->getSaveDir() / "brain4.txt")) {
             std::istringstream in(std::move(memory).unwrap());
             brain.read(in);
-        }
+        } else brain.teachSpikes();
     }
 
     void save() {
@@ -64,7 +64,7 @@ namespace ai {
         search.write(out);
         put(level, out.str());
         brain.write(memory);
-        put("brain.txt", memory.str());
+        put("brain4.txt", memory.str());
     }
 
     void load(PlayLayer* pl) {
@@ -96,39 +96,34 @@ namespace ai {
         else search.read(in);
     }
 
-    // Describes the moment: the player's state and the two nearest objects ahead
-    gdai::Key sense(PlayerObject* p) {
-        uint64_t key = 1469598103934665603ull;
-        auto add = [&](int v) { key = (key ^ static_cast<uint64_t>(v + 1000)) * 1099511628211ull; };
-        add(p->m_isShip); add(p->m_isBall); add(p->m_isBird); add(p->m_isDart);
-        add(p->m_isRobot); add(p->m_isSpider); add(p->m_isSwing);
-        add(p->m_isUpsideDown); add(p->m_isOnGround);
-        add(std::clamp(static_cast<int>(p->m_yVelocity / 4), -3, 3));
-        add(static_cast<int>(p->m_playerSpeed * 10));
-        uint64_t rough = 88172645463325252ull;
-        auto addRough = [&](int v) { rough = (rough ^ static_cast<uint64_t>(v + 1000)) * 1099511628211ull; };
-        addRough(p->m_isShip + 2 * p->m_isBall + 4 * p->m_isBird + 8 * p->m_isDart
-            + 16 * p->m_isRobot + 32 * p->m_isSpider + 64 * p->m_isSwing);
-        addRough(p->m_isUpsideDown); addRough(p->m_isOnGround);
+    // Layout view: only blocks, hazards, pads and orbs. Decoration is never seen.
+    gdai::Sight sense(PlayerObject* p) {
+        gdai::Sight view;
+        bool flying = p->m_isShip || p->m_isBird || p->m_isDart || p->m_isSwing;
+        view.v[gdai::CELLS] = p->m_isOnGround;
+        view.v[gdai::CELLS + 1] = p->m_isUpsideDown;
+        view.v[gdai::CELLS + 2] = flying;
+        view.v[gdai::CELLS + 3] = p->m_yVelocity > 1;
+        view.v[gdai::CELLS + 4] = p->m_yVelocity < -1;
+        view.v[gdai::CELLS + 5] = p->m_isBall || p->m_isSpider || p->m_isRobot;
         float x = p->getPositionX(), y = p->getPositionY();
-        auto it = std::lower_bound(things.begin(), things.end(), x - 15.f,
+        float up = p->m_isUpsideDown ? -1.f : 1.f;
+        auto it = std::lower_bound(things.begin(), things.end(), x - 10.f,
             [](Thing const& t, float v) { return t.x < v; });
-        int found = 0;
         sight = "clear ahead";
-        for (; it != things.end() && it->x < x + 300.f && found < 2; ++it) {
-            if (std::abs(it->y - y) > 120.f) continue;
-            add(static_cast<int>((it->x - x) / 20.f));
-            add(static_cast<int>((it->y - y) / 30.f));
-            add(it->type);
-            if (found++ == 0) {
-                addRough(it->type);
-                addRough(static_cast<int>((it->x - x) / 30.f));
-                std::string what = it->type == 0 ? "block" : it->type == 2 ? "hazard"
-                    : fmt::format("object type {}", it->type);
-                sight = fmt::format("{} {:.0f} blocks ahead", what, std::max(0.f, it->x - x) / 30.f);
+        bool first = true;
+        for (; it != things.end() && it->x < x + 230.f; ++it) {
+            int t = it->type;
+            int kind = (t == 0 || t == 25) ? 0 : (t == 2 || t == 47) ? 1 : (t >= 8 && t <= 13) ? 2 : -1;
+            if (kind < 0 || std::abs(it->y - y) > 105.f) continue;
+            view.add(it->x - x, (it->y - y) * up, kind);
+            if (first) {
+                char const* names[] = {"block", "hazard", "pad or orb"};
+                sight = fmt::format("{} {:.0f} blocks ahead", names[kind], std::max(0.f, it->x - x) / 30.f);
+                first = false;
             }
         }
-        return {key, rough};
+        return view;
     }
 
     // Called at the start of every attempt
@@ -205,7 +200,7 @@ namespace ai {
         static_cast<CCLabelBMFont*>(node->getChildByID("text"))->setString(fmt::format(
             "Best {:.1f}%   Attempt {}   speed {}x\nI see: {}\nI'm {}\nTechnique: {}\nMemory: wait {:.0f}% safe, jump {:.0f}% safe\nLast: {}\n{} situations remembered",
             bestPercent, attempts + 1, speed, sight, search.doing, search.technique,
-            search.wait * 100, search.jump * 100, lesson, brain.table.size()).c_str());
+            search.wait * 100, search.jump * 100, lesson, brain.size()).c_str());
         // keep the bar under the text, however many lines it has
         float y = -node->getChildByID("text")->getScaledContentSize().height - 10.f;
         node->getChildByID("back")->setPositionY(y);

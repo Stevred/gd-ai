@@ -1,3 +1,19 @@
+# v4.0.0
+
+- New brain: a small neural network shared by all levels
+- Sees only the layout, never decoration
+- Starts out taught to jump spikes
+- Can sight read new parts
+- Timing tests now look different from each other
+- Fixed: memory jumping just before a tested jump
+- Fixed: Forget could erase shared memory
+- Fixed: saving, green bar overlap, "try" renamed to "Attempt"
+
+# v3.0.1
+
+- When stuck, tries every jump timing in order first
+- Memory no longer jumps just before a jump being tested
+
 # v3.0.0
 
 - Six techniques that it switches between when stuck
