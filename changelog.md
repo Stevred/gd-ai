@@ -1,3 +1,15 @@
+# Changelog
+
+## 6.1.0
+- Fixed candidate replay: timing shifts, hold-length edits, and removed inputs are now executed from the saved candidate path instead of being bypassed by neural decisions after the edit point.
+- Treat solid blocks as obstacle targets alongside hazards, allowing the timing sweep to focus on blocks as well as spikes.
+- Increased exploration in uncertain sections and scaled learning passes with the number of failed attempts.
+- Added a bounded neural hold and short release interval to prevent endless jump-hold loops in unexplored sections; learned path holds remain unchanged.
+- Released the input on every death, including full-start mode.
+- Made the Practice Mode setting explicit: ON enables classic checkpoint learning; OFF disables Practice Mode and retries from the start.
+- Restore the user's original Practice Mode state when the AI is turned off or the level is quit.
+- Keep full-start learning for platformer levels to avoid mixing platformer checkpoints with classic step tracking.
+
 # v6.0.0
 
 - Targets Geode SDK 6.2.1 for the current Geometry Dash 2.2091 release line.

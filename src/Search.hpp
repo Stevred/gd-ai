@@ -1,4 +1,4 @@
-// GD AI 6.0.0 learning engine.
+// GD AI 6.1.0 learning engine.
 // A level is learned as a sequence of button intervals. When progress stalls,
 // the search concentrates on the last known hazard instead of blindly changing
 // a random point in the whole run.
@@ -44,12 +44,15 @@ struct Sight {
     bool ground() const { return v[CELLS] != 0; }
     bool flying() const { return v[CELLS + 2] != 0; }
 
-    // Approximate distance to the nearest visible hazard, in game units.
+    // Distance to the nearest obstacle in game units. Solid blocks matter just
+    // as much as spikes for timing: a block can kill the player even though it
+    // is not classified by Geometry Dash as a Hazard object.
     float nearestHazardDx() const {
         int nearest = GRID_W;
         for (int row = 0; row < GRID_H; ++row) {
             for (int col = 0; col < GRID_W; ++col) {
-                if (v[(row * GRID_W + col) * OBJECT_KINDS + 1])
+                int base = (row * GRID_W + col) * OBJECT_KINDS;
+                if (v[base] || v[base + 1])
                     nearest = std::min(nearest, col);
             }
         }
@@ -57,7 +60,7 @@ struct Sight {
     }
 };
 
-// One shared network learns what layouts tend to require. The new 6.0 input
+// One shared network learns what layouts tend to require. The 6.0 input
 // shape is stored in brain6.txt so an older brain4.txt is never overwritten.
 struct Brain {
     std::vector<float> w = std::vector<float>((INPUTS + 2) * HIDDEN + 1);
@@ -203,6 +206,9 @@ public:
         attemptHazardTarget = -1;
         previousSampleStep = -1;
         previousSampleX = 0.f;
+        brainHoldTicks = 0;
+        brainReleaseTicks = 0;
+        lastBrainWasFlying = false;
         technique = "following the best path";
         if (watch) {
             clearRetryCandidate();
@@ -253,8 +259,17 @@ public:
     template <class Sense>
     bool down(int step, Brain& brain, Sense sense) {
         bool press = false;
-        if (watching || beaten || step < cut) {
-            doing = beaten ? "replaying the winning path" : "following the saved path";
+        // best is the complete, known input schedule up to bestStep. Earlier
+        // versions stopped replaying that schedule at `cut` and asked the neural
+        // net to decide again, so edited timings were saved but never executed.
+        // Replaying the candidate schedule makes every timing/hold/removal edit
+        // real. Neural exploration is reserved for the section beyond the frontier.
+        int replayUntil = bestStep;
+        for (auto const& p : best)
+            replayUntil = std::max(replayUntil, p.start + p.length - 1);
+        bool knownPath = watching || beaten || step <= replayUntil;
+        if (knownPath) {
+            doing = beaten ? "replaying the winning path" : "replaying the candidate path";
             for (auto const& p : best) {
                 if (step >= p.start && step < p.start + p.length) {
                     press = true;
@@ -271,22 +286,55 @@ public:
                 seen.push_back({step, key, press});
             }
         } else {
-            if (step % 4 == 0) {
+            if (step % 4 == 0 && brainReleaseTicks == 0) {
                 Sight key = sense();
                 updateHazardEstimate(step, key);
                 jump = brain.think(key);
                 wait = 1.f - jump;
                 choice = jump > 0.5f;
+                lastBrainWasFlying = key.flying();
                 doing = choice ? "memory says press" : "memory says wait";
-                // Keep exploration rare once an area has reliable lessons.
+
+                // An unfamiliar state should be explored, not interpreted as a
+                // confident instruction to wait. Increase exploration as the
+                // learner gets stuck, while retaining confident learned choices.
                 float uncertainty = 1.f - std::abs(jump - 0.5f) * 2.f;
-                if (pick(0, 99) < static_cast<int>(std::clamp(uncertainty * 5.f, 0.f, 5.f))) {
-                    choice = !choice;
-                    doing = "testing the other choice";
+                float exploreRate = std::clamp(
+                    0.16f + uncertainty * 0.58f + std::min(stuck, 40) * 0.004f,
+                    0.16f, 0.84f);
+                if (pick(0, 999) < static_cast<int>(exploreRate * 1000.f)) {
+                    choice = pick(0, 1) != 0;
+                    doing = "exploring a different input";
                 }
                 seen.push_back({step, key, choice});
             }
-            press = choice;
+
+            if (brainReleaseTicks > 0) {
+                press = false;
+                --brainReleaseTicks;
+                choice = false;
+                brainHoldTicks = 0;
+                doing = "releasing after a long hold";
+            } else {
+                press = choice;
+                if (press) {
+                    ++brainHoldTicks;
+                    // Avoid the endless held-jump failure mode in unexplored
+                    // sections. Flying modes need longer control windows than
+                    // cube/robot-style modes; known, learned holds are untouched.
+                    int maxHold = lastBrainWasFlying ? 180 : 48;
+                    if (brainHoldTicks >= maxHold) {
+                        press = false;
+                        choice = false;
+                        brainHoldTicks = 0;
+                        brainReleaseTicks = 4;
+                        doing = "breaking a repeated hold";
+                    }
+                } else {
+                    brainHoldTicks = 0;
+                }
+            }
+
             if (forcing(step)) {
                 press = true;
                 doing = "testing a new input";
@@ -310,7 +358,9 @@ public:
             if (completed || s.step < step - 120)
                 brain.remember(s.key, s.press, better);
         }
-        brain.study(3200);
+        // Spend more learning time on a section that has resisted repeated
+        // attempts, with a firm cap to keep death/retry transitions responsive.
+        brain.study(std::clamp(4800 + stuck * 160, 4800, 12000));
 
         if (!original.empty()) {
             best = original;
@@ -405,6 +455,8 @@ private:
     int previousSampleStep = -1;
     float previousSampleX = 0.f;
     bool watching = false, held = false, choice = false;
+    int brainHoldTicks = 0, brainReleaseTicks = 0;
+    bool lastBrainWasFlying = false;
 
     void clearRetryCandidate() {
         retryBest.clear();
@@ -501,7 +553,7 @@ private:
                 : strategy == 5 ? "removing a failed input"
                 : "rewriting the local path";
             proposedStart = target + pick(-180, 90);
-            proposedLength = strategy == 2 ? pick(72, 240)
+            proposedLength = strategy == 2 ? pick(36, 180)
                 : lengths[pick(0, static_cast<int>(std::size(lengths)) - 1)];
         }
 

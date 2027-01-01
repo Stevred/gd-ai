@@ -1,12 +1,18 @@
 {
   "geode": "6.2.1",
-  "gd": { "win": "2.2091" },
-  "version": "v6.0.0",
+  "gd": {
+    "win": "2.2091"
+  },
+  "version": "v6.1.0",
   "id": "stevred.gd-ai",
   "name": "GD AI",
   "developer": "Stevred",
-  "description": "An adaptive Geometry Dash learner with hazard-focused timing search and practice checkpoint recovery.",
-  "tags": ["gameplay", "offline", "cheat"],
+  "description": "An adaptive Geometry Dash learner with executable timing search, bounded exploration, and optional Practice Mode checkpoint recovery.",
+  "tags": [
+    "gameplay",
+    "offline",
+    "cheat"
+  ],
   "settings": {
     "show-info": {
       "type": "bool",
@@ -22,8 +28,8 @@
     },
     "checkpoint-assist": {
       "type": "bool",
-      "name": "Checkpoint-assisted learning",
-      "description": "Use Practice Mode and place a checkpoint about 4 percentage points before the best progress, so later attempts can focus on the difficult section.",
+      "name": "Use Practice Mode checkpoints",
+      "description": "ON: enable Practice Mode and place a checkpoint about 4 percentage points before the best progress. OFF: disable Practice Mode during learning and restart from the beginning after every death.",
       "default": true
     }
   }

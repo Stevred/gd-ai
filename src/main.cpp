@@ -20,6 +20,7 @@ namespace ai {
     Mode mode = Mode::Off;
     bool used = false, over = false, restart = false, held = false;
     bool checkpointAssist = false, checkpointPlaced = false, checkpointAssistOwned = false;
+    bool practiceModeBeforeAI = false;
     bool checkpointRestoreObserved = false;
     int speed = 1, step = 0, attempts = 0, checkpointStep = 0;
     float checkpointTargetPercent = 75.f, checkpointX = -1.f, lastPlayerX = -1.f;
@@ -136,7 +137,13 @@ namespace ai {
     }
 
     void configureCheckpointAssist(PlayLayer* pl) {
-        checkpointAssist = Mod::get()->getSettingValue<bool>("checkpoint-assist");
+        bool requested = Mod::get()->getSettingValue<bool>("checkpoint-assist");
+        // The AI owns the Practice Mode choice for the duration of a run. When
+        // assist is OFF it explicitly disables Practice Mode so deaths always
+        // return to the start; when ON it enables Practice Mode for classic
+        // levels. Platformer mode uses full-start learning to avoid mixing its
+        // built-in checkpoint system with the classic checkpoint step counter.
+        checkpointAssist = requested && pl && !pl->m_isPlatformer;
         search.setAnchor(0);
         checkpointPlaced = false;
         checkpointStep = 0;
@@ -148,16 +155,26 @@ namespace ai {
         checkpointAssistOwned = false;
         checkpointRestoreObserved = false;
         checkpointSamples.clear();
-        if (!checkpointAssist || !pl || pl->m_isPlatformer) {
-            checkpointAssist = false; // this helper is for classic-mode Practice checkpoints
-            return;
-        }
-        if (!pl->m_isPracticeMode) {
-            pl->togglePracticeMode(true);
+        if (!pl) return;
+
+        practiceModeBeforeAI = pl->m_isPracticeMode;
+        bool desiredPracticeMode = checkpointAssist;
+        if (pl->m_isPracticeMode != desiredPracticeMode) {
+            pl->togglePracticeMode(desiredPracticeMode);
             checkpointAssistOwned = true;
         }
-        pl->removeAllCheckpoints();
+        if (checkpointAssist) pl->removeAllCheckpoints();
         search.setAnchor(0);
+    }
+
+    void restorePracticeMode(PlayLayer* pl) {
+        if (pl && checkpointAssistOwned && pl->m_isPracticeMode != practiceModeBeforeAI)
+            pl->togglePracticeMode(practiceModeBeforeAI);
+        checkpointAssistOwned = false;
+        checkpointAssist = false;
+        checkpointPlaced = false;
+        checkpointRestoreObserved = false;
+        checkpointSamples.clear();
     }
 
     void maybePlaceCheckpoint(PlayLayer* pl) {
@@ -295,12 +312,17 @@ namespace ai {
     }
 
     void release(GJBaseGameLayer* game) {
-        if (held) { game->handleButton(false, 1, true); held = false; }
+        if (!game) return;
+        // Send an explicit release whenever the AI owns input, even if its cached
+        // flag desynchronised during a Practice Mode restore. Do not disturb
+        // ordinary manual play while the AI is OFF.
+        if (held || on()) game->handleButton(false, 1, true);
+        held = false;
     }
 
     void finished(float percent, float x, bool completed) {
         auto pl = PlayLayer::get();
-        if (over || !pl || (pl->m_isPracticeMode && !checkpointAssist)) return;
+        if (over || !pl) return;
         over = true;
         ++attempts;
         bool wasBeaten = search.beaten;
@@ -359,7 +381,7 @@ namespace ai {
         if (!show) return;
 
         static_cast<CCLabelBMFont*>(node->getChildByID("text"))->setString(fmt::format(
-            "Best {:.1f}%   Attempt {}   speed {}x\nI see: {}\nI'm {}\nTechnique: {}\nMemory: wait {:.0f}%, press {:.0f}%\nCheckpoint: {}\nLast: {}\n{} situations remembered",
+            "Best {:.1f}%   Attempt {}   speed {}x\nI see: {}\nI'm {}\nTechnique: {}\nMemory: wait {:.0f}%, press {:.0f}%\nPractice checkpoint: {}\nLast: {}\n{} situations remembered",
             bestPercent, attempts + 1, speed, sight, search.doing, search.technique,
             search.wait * 100, search.jump * 100,
             checkpointPlaced ? fmt::format("{:.1f}%", checkpointTargetPercent) : "off / not set",
@@ -393,7 +415,7 @@ class $modify(GJBaseGameLayer) {
     void processCommands(float dt, bool isHalfTick, bool isLastTick) {
         auto pl = PlayLayer::get();
         if (ai::on() && pl && static_cast<GJBaseGameLayer*>(pl) == this && !isHalfTick
-            && (!pl->m_isPracticeMode || ai::checkpointAssist) && !pl->m_player1->m_isDead) {
+            && pl->m_player1 && !pl->m_player1->m_isDead) {
             float x = m_player1->getPositionX();
             // Practice mode restores the saved player state without restarting the
             // whole level. Detect that rewind and restart only the learned segment.
@@ -429,6 +451,7 @@ class $modify(PlayLayer) {
         ai::checkpointAssist = false;
         ai::checkpointPlaced = false;
         ai::checkpointAssistOwned = false;
+        ai::practiceModeBeforeAI = false;
         ai::checkpointRestoreObserved = false;
         ai::checkpointSamples.clear();
         ai::checkpointStep = 0;
@@ -475,7 +498,9 @@ class $modify(PlayLayer) {
         m_isTestMode = before;
         if (ai::on() && object != m_anticheatSpike && player->m_isDead) {
             ai::finished(this->getCurrentPercent(), m_player1->getPositionX(), false);
-            if (ai::checkpointAssist) ai::release(this);
+            // Release input on every death, including full-start mode. Otherwise
+            // a held button can survive the death transition into the next run.
+            ai::release(this);
         }
     }
 
@@ -489,7 +514,9 @@ class $modify(PlayLayer) {
 
     void onQuit() {
         if (ai::on()) ai::save();
+        ai::release(this);
         ai::mode = ai::Mode::Off;
+        ai::restorePracticeMode(this);
         PlayLayer::onQuit();
     }
 };
@@ -540,12 +567,7 @@ class $modify(AIPauseLayer, PauseLayer) {
         } else {
             ai::release(pl);
             ai::mode = ai::Mode::Off;
-            if (ai::checkpointAssist && ai::checkpointAssistOwned && pl->m_isPracticeMode)
-                pl->togglePracticeMode(false);
-            ai::checkpointAssist = false;
-            ai::checkpointPlaced = false;
-            ai::checkpointSamples.clear();
-            ai::checkpointRestoreObserved = false;
+            ai::restorePracticeMode(pl);
         }
         rename(button, modeName());
     }
