@@ -1,5 +1,16 @@
 # Changelog
 
+## 6.6.0
+- Fixed the repeat-input loop: a new jump inserted inside an existing hold no longer counts as a different experiment.
+- Added explicit release windows that take priority over normal and forced jump presses, allowing long holds to be split into separate timed actions.
+- Candidate fingerprints now represent the normalized effective press/release timeline, not just proposed button presses.
+- Every failed learning attempt advances to a new unique candidate rather than automatically retrying the same candidate twice.
+- Progress is now judged by percentage gain (at least 0.05 percentage points) rather than elapsed ticks alone. The accepted best percentage is not advanced by tiny pixel-only changes, so near-zero progress no longer resets the stuck counter.
+- Expanded the timing sweep around the best frontier and added short taps, paired pulses, changed hold lengths, and release-gap duration experiments.
+- Added optional movement-stall detection. When horizontal movement remains near zero for consecutive probe windows, the AI temporarily tries an experiment-specific pulse sequence.
+- Save tried candidate fingerprints after every death and persist release-gap/candidate/stall metadata in a `GDAI66` extension. A mid-experiment save preserves the last accepted path. Existing `.v3.txt` filenames, `brain6.txt`, and old `GDAI65` reads remain supported.
+- HUD now reports candidate tick/length, release-gap count, and movement-stall recoveries.
+
 ## 6.5.0
 - Fixed duplicate experiment detection: candidate IDs no longer include the attempt number, so repeated timing/hold proposals are genuinely skipped.
 - Added object-aware timing targets for blocks, hazards, jump pads, gravity pads, jump rings, special orbs, and dash rings.

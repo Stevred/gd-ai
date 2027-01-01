@@ -1,4 +1,4 @@
-// GD AI 6.5.0 learning engine.
+// GD AI 6.6.0 learning engine.
 // A level is learned as a sequence of button intervals. When progress stalls,
 // the search concentrates on the last known hazard instead of blindly changing
 // a random point in the whole run.
@@ -229,6 +229,12 @@ public:
     }
     int experimentCount() const { return experiments; }
     int duplicateCount() const { return duplicateCandidates; }
+    int releaseGapCount() const { return static_cast<int>(released.size()); }
+    int lastCandidateStart() const { return candidateStart; }
+    int lastCandidateLength() const { return candidateLength; }
+    int lastCandidateMode() const { return candidateMode; }
+    int motionStallEvents() const { return stallEvents; }
+    void setRandomSeed(uint32_t seed) { rng.seed(seed); }
 
     void begin(bool watch) {
         if (!original.empty()) best = original;
@@ -238,6 +244,7 @@ public:
         watching = watch;
         held = choice = false;
         forced.clear();
+        released.clear();
         cut = std::numeric_limits<int>::max();
         attemptTargetStep = -1;
         attemptTargetKind = -1;
@@ -247,24 +254,21 @@ public:
         brainHoldTicks = 0;
         brainReleaseTicks = 0;
         lastBrainWasFlying = false;
+        motionProbeStep = -1;
+        motionProbeX = 0.f;
+        stagnantWindows = 0;
+        stallPulseStart = -1;
+        stallPulseUntil = -1;
+        stallPulseOffset = 0;
         technique = "following the best path";
         if (watch) {
             clearRetryCandidate();
             return;
         }
 
-        // Repeat a promising candidate twice before moving on. The exact input
-        // sequence is restored, so these are genuine repeat attempts rather than
-        // two new random guesses that only look similar.
-        if (retryReady && retriesLeft > 0) {
-            best = retryBest;
-            original = retryOriginal;
-            forced = retryForced;
-            cut = retryCut;
-            --retriesLeft;
-            technique = "retrying a promising path";
-            return;
-        }
+        // A failed candidate is never blindly replayed. Each new learning
+        // attempt produces a different normalized button schedule.
+        clearRetryCandidate();
 
         if (beaten && !best.empty()) {
             original = best;
@@ -296,7 +300,8 @@ public:
 
     template <class Sense>
     bool down(int step, Brain& brain, Sense sense,
-              bool objectAwareTargets = true, bool adaptiveHolds = true) {
+              bool objectAwareTargets = true, bool adaptiveHolds = true,
+              bool antiStall = true) {
         bool press = false;
         // best is the complete, known input schedule up to bestStep. Earlier
         // versions stopped replaying that schedule at `cut` and asked the neural
@@ -389,17 +394,60 @@ public:
             }
         }
 
+        // Release windows have final priority over ordinary and forced presses.
+        // This is what lets an experiment split a long, otherwise endless hold.
+        if (releasing(step)) {
+            press = false;
+            doing = "testing a release gap";
+        }
+
+        // Detect a run that advances only a tiny amount for a sustained period.
+        // In that case, temporarily replace the stale control with a pulse train
+        // whose phase changes for each experiment. This is a last-resort escape
+        // hatch, not the normal control path.
+        if (!watching && antiStall && step % 24 == 0) {
+            Sight motion = sense();
+            if (motionProbeStep >= 0 && step > motionProbeStep) {
+                float moved = std::abs(motion.worldX - motionProbeX);
+                if (moved < 1.25f) ++stagnantWindows;
+                else stagnantWindows = 0;
+                if (stagnantWindows >= 4) {
+                    stallPulseStart = step;
+                    stallPulseUntil = step + 144;
+                    stallPulseOffset = (experiments * 7 + stallEvents * 11) % 31;
+                    ++stallEvents;
+                    stagnantWindows = 0;
+                }
+            }
+            motionProbeStep = step;
+            motionProbeX = motion.worldX;
+        }
+        if (stallPulseStart >= 0 && step <= stallPulseUntil) {
+            int phase = (step - stallPulseStart + stallPulseOffset) % 32;
+            press = (phase < 4) || (phase >= 13 && phase < 17);
+            doing = "breaking a movement stall";
+        }
+
         if (press && !held) run.push_back({step, 1});
         else if (press && !run.empty()) run.back().length = step - run.back().start + 1;
         held = press;
         return press;
     }
 
-    bool end(int step, bool completed, Brain& brain) {
+    bool end(int step, bool completed, Brain& brain,
+             float progressPercent = -1.f, float previousBestPercent = -1.f,
+             int studyBudget = -1) {
         if (watching) return false;
+        // Step count alone is not progress: a player can move only a pixel or
+        // remain near one obstacle while the timer keeps advancing. When the
+        // caller supplies percent, require a meaningful percentage gain before
+        // resetting the stuck counter. Legacy/unit-test callers keep step logic.
+        bool meaningfulProgress = progressPercent >= 0.f && previousBestPercent >= 0.f
+            ? progressPercent >= previousBestPercent + 0.05f
+            : step > bestStep;
         bool better = completed
             ? (!beaten || run.size() < (original.empty() ? best : original).size())
-            : (!beaten && step > bestStep);
+            : (!beaten && meaningfulProgress);
 
         // Every safely observed state is useful, including airborne cube states.
         for (auto const& s : seen) {
@@ -410,8 +458,9 @@ public:
                 brain.remember(s.key, s.press, better);
         }
         // Spend more learning time on a section that has resisted repeated
-        // attempts, with a firm cap to keep death/retry transitions responsive.
-        brain.study(std::clamp(6000 + std::min(stuck, 50) * 240, 6000, 18000));
+        // attempts, with a firm cap to keep death/attempt transitions responsive.
+        brain.study(studyBudget >= 0 ? studyBudget
+            : std::clamp(6000 + std::min(stuck, 50) * 240, 6000, 18000));
 
         if (!original.empty()) {
             best = original;
@@ -420,30 +469,32 @@ public:
 
         if (better) {
             best = mergeSegment(run);
-            bestStep = step;
+            bestStep = std::max(bestStep, step);
             stuck = 0;
             tried.clear();
             clearRetryCandidate();
         } else {
             ++stuck;
-            // If the attempt died well before the candidate's changed section,
-            // repeating it cannot teach anything. Otherwise keep its two retries.
-            if (retryReady && (step < retryStart - 120 || retriesLeft == 0))
-                clearRetryCandidate();
+            // No identical-candidate retry is scheduled in 6.6.0. Legacy retry
+            // fields remain readable only for compatibility with 6.5.0 saves.
+            clearRetryCandidate();
         }
         if (completed) beaten = true;
         return better;
     }
 
     void write(std::ostream& out) const {
-        out << bestStep << ' ' << beaten << ' ' << best.size() << '\n';
-        for (auto const& p : best) out << p.start << ' ' << p.length << '\n';
+        // If a candidate is still being tested (e.g. the player pauses and
+        // quits), persist the last accepted path, not its unverified mutation.
+        auto const& savedBest = original.empty() ? best : original;
+        out << bestStep << ' ' << beaten << ' ' << savedBest.size() << '\n';
+        for (auto const& p : savedBest) out << p.start << ' ' << p.length << '\n';
         out << tried.size() << '\n';
         for (auto id : tried) out << id << '\n';
         out << stuck << '\n';
         // Keep the historical two-integer tail readable, but reinterpret its
-        // second value as the current object target tick. The GDAI65 extension
-        // below is optional, so older save files remain valid.
+        // second value as the current object target tick. GDAI65 and GDAI66 are
+        // append-only extensions, so older save files remain valid.
         out << anchorStep << ' ' << frontierTargetStep << '\n';
         out << "GDAI65 1 " << experiments << ' ' << duplicateCandidates << ' '
             << frontierTargetKind << ' ' << retryReady << ' ' << retriesLeft << ' '
@@ -456,6 +507,9 @@ public:
         writePresses(retryOriginal);
         writePresses(retryForced);
         out << "RNG\n" << rng << '\n';
+        out << "GDAI66 1 " << candidateStart << ' ' << candidateLength << ' '
+            << candidateMode << ' ' << stallEvents << '\n';
+        writePresses(released);
     }
 
     bool read(std::istream& in) {
@@ -519,6 +573,32 @@ public:
                 if (!(in >> rng)) rng.seed(1);
             }
         }
+        std::string newerMagic;
+        int newerVersion = 0;
+        if (in >> newerMagic && newerMagic == "GDAI66"
+            && in >> newerVersion && newerVersion == 1) {
+            if (!(in >> candidateStart >> candidateLength >> candidateMode >> stallEvents)) {
+                clear();
+                return false;
+            }
+            size_t count = 0;
+            if (!(in >> count) || count > 100000) {
+                clear();
+                return false;
+            }
+            released.resize(count);
+            for (auto& p : released) {
+                if (!(in >> p.start >> p.length) || p.start < 0
+                    || p.length < 1 || p.length > 100000) {
+                    clear();
+                    return false;
+                }
+            }
+            candidateStart = std::max(0, candidateStart);
+            candidateLength = std::clamp(candidateLength, 0, 100000);
+            candidateMode = std::clamp(candidateMode, 0, 5);
+            stallEvents = std::max(0, stallEvents);
+        }
         return true;
     }
 
@@ -544,6 +624,7 @@ private:
     std::set<uint64_t> tried;
     std::mt19937 rng{std::random_device{}()};
     std::vector<Press> forced;
+    std::vector<Press> released; // explicit button-up windows overriding all holds
     std::vector<Press> retryBest, retryOriginal, retryForced;
     int retryCut = 0, retryStart = 0, retriesLeft = 0;
     bool retryReady = false;
@@ -558,6 +639,11 @@ private:
     float estimatedSpeedPerTick = 0.f;
     int experiments = 0;
     int duplicateCandidates = 0;
+    int candidateStart = 0, candidateLength = 0, candidateMode = 0;
+    int motionProbeStep = -1, stagnantWindows = 0;
+    float motionProbeX = 0.f;
+    int stallPulseStart = -1, stallPulseUntil = -1, stallPulseOffset = 0;
+    int stallEvents = 0;
     bool watching = false, held = false, choice = false;
     int brainHoldTicks = 0, brainReleaseTicks = 0;
     bool lastBrainWasFlying = false;
@@ -571,13 +657,9 @@ private:
     }
 
     void snapshotCandidate() {
-        retryBest = best;
-        retryOriginal = original;
-        retryForced = forced;
-        retryCut = cut;
-        retryStart = cut;
-        retriesLeft = 2;
-        retryReady = true;
+        // Kept as a compatibility hook for old call sites/save fields. 6.6.0
+        // deliberately does not replay an identical candidate on the next run.
+        clearRetryCandidate();
     }
 
     int pick(int a, int b) {
@@ -590,60 +672,70 @@ private:
         return false;
     }
 
-    uint64_t candidateFingerprint(int strategy, int start, int length,
-                                  int secondStart, int action) const {
-        std::vector<Press> candidate = best;
-        std::vector<Press> extras = forced;
+    bool releasing(int step) const {
+        for (auto const& r : released)
+            if (step >= r.start && step < r.start + r.length) return true;
+        return false;
+    }
 
-        if (strategy == 3) {
-            extras.push_back({start, std::max(4, length / 2)});
-            extras.push_back({secondStart, length});
-        } else if (strategy == 5 && action >= 0 && candidate.size() > 1) {
-            candidate.erase(candidate.begin() + action);
-        } else if ((strategy == 4 || strategy == 6) && action >= 0) {
-            candidate[action].start = start;
-            candidate[action].length = length;
-            if (strategy == 6) extras.push_back({secondStart, std::max(4, length / 2)});
-        } else if (strategy == 7) {
-            extras.push_back({start, 4});
-            extras.push_back({secondStart, 4});
-        } else if (strategy == 8 && action >= 0) {
-            candidate[action].length = std::max(4, candidate[action].length / 2);
-            extras.push_back({secondStart, 4});
-        } else if (action >= 0 && strategy <= 2) {
-            candidate[action].start = start;
-            candidate[action].length = length;
-        } else {
-            extras.push_back({start, length});
-        }
-
-        candidate.insert(candidate.end(), extras.begin(), extras.end());
-        std::sort(candidate.begin(), candidate.end(), [](Press const& a, Press const& b) {
-            if (a.start != b.start) return a.start < b.start;
-            return a.length < b.length;
+    uint64_t candidateFingerprint(std::vector<Press> const& candidate,
+                                  std::vector<Press> const& pressWindows,
+                                  std::vector<Press> const& releaseWindows) const {
+        // Hash the *effective* input timeline. An extra press inside an
+        // existing continuous hold is not a new experiment; release windows
+        // split holds and therefore participate in the schedule itself.
+        struct Event { int at; int pressDelta; int releaseDelta; };
+        std::vector<Event> events;
+        events.reserve((candidate.size() + pressWindows.size() + releaseWindows.size()) * 2);
+        auto addPressEvents = [&](std::vector<Press> const& list, bool release) {
+            for (auto const& p : list) {
+                if (p.length <= 0) continue;
+                int start = p.start;
+                int finish = p.start + p.length;
+                if (release) {
+                    events.push_back({start, 0, 1});
+                    events.push_back({finish, 0, -1});
+                } else {
+                    events.push_back({start, 1, 0});
+                    events.push_back({finish, -1, 0});
+                }
+            }
+        };
+        addPressEvents(candidate, false);
+        addPressEvents(pressWindows, false);
+        addPressEvents(releaseWindows, true);
+        if (events.empty()) return 0xCBF29CE484222325ULL;
+        std::sort(events.begin(), events.end(), [](Event const& a, Event const& b) {
+            return a.at < b.at;
         });
 
-        // Adjacent/overlapping intervals create one continuous button hold, so
-        // normalize them before hashing to avoid counting equivalent schedules
-        // as different experiments.
-        std::vector<Press> normalized;
-        normalized.reserve(candidate.size());
-        for (auto const& p : candidate) {
-            if (p.length <= 0) continue;
-            if (!normalized.empty()
-                && p.start <= normalized.back().start + normalized.back().length) {
-                int end = std::max(normalized.back().start + normalized.back().length,
-                    p.start + p.length);
-                normalized.back().length = end - normalized.back().start;
-            } else {
-                normalized.push_back(p);
+        std::vector<Press> effective;
+        int pressCount = 0;
+        int releaseCount = 0;
+        int previous = events.front().at;
+        size_t index = 0;
+        while (index < events.size()) {
+            int at = events[index].at;
+            if (at > previous && pressCount > 0 && releaseCount == 0) {
+                if (!effective.empty() && effective.back().start + effective.back().length == previous)
+                    effective.back().length += at - previous;
+                else effective.push_back({previous, at - previous});
             }
+            int pressDelta = 0, releaseDelta = 0;
+            while (index < events.size() && events[index].at == at) {
+                pressDelta += events[index].pressDelta;
+                releaseDelta += events[index].releaseDelta;
+                ++index;
+            }
+            pressCount = std::max(0, pressCount + pressDelta);
+            releaseCount = std::max(0, releaseCount + releaseDelta);
+            previous = at;
         }
 
         uint64_t hash = 0xCBF29CE484222325ULL;
         auto mix = [&](uint64_t value) { hash = (hash ^ value) * 0x100000001B3ULL; };
-        mix(static_cast<uint64_t>(normalized.size()));
-        for (auto const& p : normalized) {
+        mix(static_cast<uint64_t>(effective.size()));
+        for (auto const& p : effective) {
             mix(static_cast<uint64_t>(p.start));
             mix(static_cast<uint64_t>(p.length));
         }
@@ -701,159 +793,166 @@ private:
     }
 
     void proposeCandidate() {
-        // First sweep timings in small increments, then broaden the search and
-        // rotate through structurally different path experiments.
+        // 6.6.0: every death produces a genuinely different effective control
+        // schedule. First split existing long holds with an explicit release;
+        // otherwise inject a timed tap around the last known failure point.
         static constexpr int offsets[] = {
-            0, -2, 2, -4, 4, -6, 6, -8, 8, -12, 12,
-            -16, 16, -24, 24, -32, 32, -48, 48, -64, 64,
-            -80, 80, -96, 96, -120, 120, -144, 144
+            0, -8, 8, -4, 4, -16, 16, -24, 24, -32, 32, -48, 48,
+            -64, 64, -80, 80, -96, 96, -128, 128, -160, 160,
+            -220, 220, -280, 280, -360, 360, -440, 440
         };
-        static constexpr int lengths[] = {
-            4, 8, 12, 16, 20, 24, 32, 40, 48, 64, 80, 96,
-            120, 160, 192, 240
+        static constexpr int durations[] = {
+            1, 2, 3, 4, 5, 6, 8, 10, 12, 16, 20, 24, 32, 40,
+            48, 64, 80, 96, 120, 160, 192, 240
         };
 
         int target = frontierTargetStep >= anchorStep
             ? frontierTargetStep
-            : std::max(anchorStep, bestStep - 36);
+            : std::max(anchorStep, bestStep - 24);
+        int ordinal = experiments;
+        int action = nearestAction(target, 480);
         int phase = std::max(0, stuck - 1);
-        int strategy = 1;
-        int proposedStart = target;
-        int proposedLength = 12;
-
-        if (phase < 64) {
-            int offsetIndex = phase % static_cast<int>(std::size(offsets));
-            int wave = phase / static_cast<int>(std::size(offsets));
-            int scale = 1 + wave / 2;
-            proposedStart = target + offsets[offsetIndex] * scale;
-            proposedLength = lengths[(phase / 2) % static_cast<int>(std::size(lengths))];
-            technique = "fine-to-wide object timing";
-        } else {
-            int group = (phase - 64) / 8;
-            strategy = 2 + group % 7; // longer, paired, move, remove, rewrite, pulse, release
-            technique = strategy == 2 ? "adaptive longer holds"
-                : strategy == 3 ? "two-input combinations"
-                : strategy == 4 ? "moving a previous input"
-                : strategy == 5 ? "removing a failed input"
-                : strategy == 6 ? "rewriting the local path"
-                : strategy == 7 ? "short pulse combinations"
-                : "shortening a held input";
-            proposedStart = target + pick(-180, 96);
-            proposedLength = strategy == 2 ? pick(48, 240)
-                : lengths[pick(0, static_cast<int>(std::size(lengths)) - 1)];
+        bool hasHoldAtTarget = false;
+        int coveringIndex = -1;
+        for (int i = 0; i < static_cast<int>(best.size()); ++i) {
+            auto const& p = best[i];
+            if (target >= p.start && target < p.start + p.length) {
+                hasHoldAtTarget = true;
+                coveringIndex = i;
+                break;
+            }
         }
 
-        proposedStart = std::clamp(proposedStart, anchorStep,
-            std::max(anchorStep, bestStep + 180));
-        int action = nearestAction(target, strategy >= 4 ? 420 : 220);
-        int spacing = pick(12, 48);
-        int secondStart = proposedStart + spacing;
+        // The experiment mode rotates rather than spending dozens of attempts
+        // on a narrow offset sweep. If a long hold covers the frontier, mode 0
+        // cuts a release gap into it immediately.
+        int mode = ordinal % 5;
+        const std::vector<Press> baselineBest = best;
+        std::vector<Press> candidate = baselineBest;
+        std::vector<Press> onWindows;
+        std::vector<Press> offWindows;
+        int changedStart = target;
+        int changedLength = durations[(ordinal * 3 + phase) % static_cast<int>(std::size(durations))];
 
-        // Hash the normalized button schedule, not the attempt number or the
-        // generator phase. This catches semantically identical schedules even
-        // when they were produced by two different experiment strategies.
         bool unique = false;
-        for (int retry = 0; retry < 128; ++retry) {
-            uint64_t id = candidateFingerprint(strategy, proposedStart, proposedLength,
-                secondStart, action);
-            if (tried.insert(id).second) {
+        uint64_t baseline = candidateFingerprint(baselineBest, {}, {});
+        for (int attempt = 0; attempt < 512 && !unique; ++attempt) {
+            candidate = baselineBest;
+            onWindows.clear();
+            offWindows.clear();
+            int j = (ordinal + attempt) % static_cast<int>(std::size(offsets));
+            int d = offsets[j] * (1 + (attempt / static_cast<int>(std::size(offsets))));
+            d = std::clamp(d, -480, 480);
+            changedStart = std::clamp(target + d, anchorStep,
+                std::max(anchorStep, bestStep + 240));
+            changedLength = durations[(ordinal * 7 + attempt * 5) % static_cast<int>(std::size(durations))];
+            int thisMode = (mode + attempt / 3) % 5;
+
+            // If an existing hold covers the target, prefer a release-gap
+            // mutation. That changes the actual button state even if adding a
+            // new press would simply merge into the old long hold.
+            if ((hasHoldAtTarget || (coveringIndex >= 0 && attempt % 3 == 0))
+                && (thisMode == 0 || thisMode == 3 || attempt == 0)) {
+                auto const& hold = baselineBest[coveringIndex];
+                int gapStart = std::clamp(changedStart, hold.start + 1,
+                    std::max(hold.start + 1, hold.start + hold.length - 2));
+                int maxGap = std::max(2, std::min(48, hold.start + hold.length - gapStart));
+                int gap = std::clamp(6 + ((ordinal * 7 + attempt * 11) % maxGap), 2, maxGap);
+                offWindows.push_back({gapStart, gap});
+                if (thisMode == 3 || ordinal % 2 == 1) {
+                    int tapStart = gapStart + gap + 2 + (attempt % 11);
+                    onWindows.push_back({tapStart, std::clamp(changedLength, 1, 24)});
+                }
+                candidateStart = gapStart;
+                candidateLength = gap;
+                candidateMode = 0; // release gap
+            } else if (thisMode == 1 && action >= 0 && action < static_cast<int>(candidate.size())) {
+                // Move and resize an existing input rather than layering a new
+                // press on top of it.
+                candidate[action].start = changedStart;
+                candidate[action].length = std::clamp(changedLength, 1, 240);
+                candidateStart = changedStart;
+                candidateLength = candidate[action].length;
+                candidateMode = 1;
+            } else if (thisMode == 2 || action < 0) {
+                // Insert a fresh tap when there is no useful prior input to edit.
+                onWindows.push_back({changedStart, std::clamp(changedLength, 1, 48)});
+                candidateStart = changedStart;
+                candidateLength = onWindows.back().length;
+                candidateMode = 2;
+            } else if (thisMode == 4 && action >= 0 && action < static_cast<int>(candidate.size())) {
+                // Remove the nearby action and test a different short pulse.
+                candidate.erase(candidate.begin() + action);
+                onWindows.push_back({changedStart, std::clamp(changedLength, 1, 24)});
+                candidateStart = changedStart;
+                candidateLength = onWindows.back().length;
+                candidateMode = 3;
+            } else {
+                // Paired pulses always contain a release gap. The second press
+                // is separately timed so rings/orbs are not treated as holds.
+                onWindows.push_back({changedStart, std::clamp(changedLength, 1, 12)});
+                int second = changedStart + onWindows.back().length + 2 + (attempt % 17);
+                onWindows.push_back({second, std::clamp(2 + (attempt % 9), 1, 12)});
+                candidateStart = changedStart;
+                candidateLength = onWindows.front().length;
+                candidateMode = 4;
+            }
+
+            uint64_t id = candidateFingerprint(candidate, onWindows, offWindows);
+            if (id != baseline && tried.insert(id).second) {
                 unique = true;
+                forced = onWindows;
+                released = offWindows;
+                best = candidate;
+                cut = std::max(anchorStep, std::min(target, candidateStart) - 2);
                 break;
             }
             ++duplicateCandidates;
-            int delta = (retry / 2 + 1) * 2;
-            proposedStart = std::clamp(target + ((retry % 2) ? -delta : delta), anchorStep,
-                std::max(anchorStep, bestStep + 180));
-            proposedLength = lengths[(phase + retry + 1) % static_cast<int>(std::size(lengths))];
-            if (strategy == 2) proposedLength = std::max(48, proposedLength);
-            secondStart = proposedStart + spacing;
         }
+
+        // If a pathological save contains only a single immutable input window,
+        // use a guaranteed local release pulse. It is still fingerprint-checked.
         if (!unique) {
-            // Some strategies (for example deleting the same one remaining
-            // press) cannot be made unique by shifting a parameter they do not
-            // use. Switch to a pulse pair at a fresh position instead.
-            strategy = 7;
-            technique = "alternate pulse route";
-            action = -1;
-            proposedLength = 4;
-            for (int retry = 0; retry < 256; ++retry) {
-                proposedStart = std::clamp(target + pick(-240, 180), anchorStep,
-                    std::max(anchorStep, bestStep + 180));
-                secondStart = proposedStart + pick(12, 72);
-                uint64_t id = candidateFingerprint(strategy, proposedStart,
-                    proposedLength, secondStart, action);
-                if (tried.insert(id).second) {
-                    unique = true;
-                    break;
-                }
+            int fallbackStart = std::max(anchorStep, target + pick(-360, 360));
+            int fallbackLength = pick(2, 24);
+            candidate = baselineBest;
+            onWindows = {{fallbackStart, fallbackLength}};
+            offWindows.clear();
+            uint64_t id = candidateFingerprint(candidate, onWindows, offWindows);
+            for (int n = 0; n < 128 && (id == baseline || tried.contains(id)); ++n) {
+                fallbackStart = std::max(anchorStep, target + pick(-480, 480));
+                fallbackLength = pick(1, 48);
+                onWindows = {{fallbackStart, fallbackLength}};
+                id = candidateFingerprint(candidate, onWindows, offWindows);
                 ++duplicateCandidates;
             }
-        }
-        ++experiments;
-
-        if (strategy == 3) {
-            forced.push_back({proposedStart, std::max(4, proposedLength / 2)});
-            forced.push_back({secondStart, proposedLength});
-            cut = std::max(anchorStep, std::min(proposedStart, secondStart));
-            snapshotCandidate();
-            return;
-        }
-
-        if (strategy == 5 && action >= 0 && best.size() > 1) {
-            original = best;
-            int oldStart = best[action].start;
-            best.erase(best.begin() + action);
-            cut = std::max(anchorStep, oldStart - 2);
-            snapshotCandidate();
-            return;
-        }
-
-        if ((strategy == 4 || strategy == 6) && action >= 0) {
-            original = best;
-            int oldStart = best[action].start;
-            best[action].start = proposedStart;
-            best[action].length = proposedLength;
-            cut = std::max(anchorStep, std::min(oldStart, proposedStart) - 2);
-            if (strategy == 6) {
-                forced.push_back({secondStart, std::max(4, proposedLength / 2)});
-                cut = std::max(anchorStep, std::min(cut, secondStart));
+            if (id != baseline && tried.insert(id).second) {
+                unique = true;
+                forced = onWindows;
+                released.clear();
+                best = candidate;
+                candidateStart = fallbackStart;
+                candidateLength = fallbackLength;
+                candidateMode = 2;
+                technique = "alternate timing fallback";
             }
-            snapshotCandidate();
-            return;
         }
 
-        if (strategy == 7) {
-            // Two taps with a genuine release gap are useful for orbs/rings and
-            // for modes where an uninterrupted hold is a poor control pattern.
-            forced.push_back({proposedStart, 4});
-            forced.push_back({secondStart, 4});
-            cut = std::max(anchorStep, proposedStart);
-            snapshotCandidate();
-            return;
+        ++experiments;
+        if (!unique) {
+            // Do not pretend a duplicate is new. Leave the input released and
+            // clearly report that the local timing space needs a wider reset.
+            forced.clear();
+            released.clear();
+            technique = "no new local timing found";
+            candidateStart = target;
+            candidateLength = 0;
+            candidateMode = 5;
         }
-
-        if (strategy == 8 && action >= 0) {
-            original = best;
-            int oldStart = best[action].start;
-            best[action].length = std::max(4, best[action].length / 2);
-            // Use the candidate's new target tick for the follow-up tap so the
-            // second half of this experiment really changes when it is executed.
-            forced.push_back({secondStart, 4});
-            cut = std::max(anchorStep, oldStart - 2);
-            snapshotCandidate();
-            return;
-        }
-
-        if (action >= 0 && strategy <= 2) {
-            original = best;
-            int oldStart = best[action].start;
-            best[action].start = proposedStart;
-            best[action].length = proposedLength;
-            cut = std::max(anchorStep, std::min(oldStart, proposedStart) - 2);
-        } else {
-            forced.push_back({proposedStart, proposedLength});
-            cut = std::max(anchorStep, proposedStart);
-        }
+        doing = "executing a fresh timing experiment";
+        original = baselineBest; // restore baseline if this candidate does not improve progress
+        // The candidate schedule is replayed directly by down(); no retry copy
+        // is created, so the next attempt must construct a different candidate.
         snapshotCandidate();
     }
 

@@ -3,11 +3,11 @@
   "gd": {
     "win": "2.2091"
   },
-  "version": "v6.5.0",
+  "version": "v6.6.0",
   "id": "stevred.gd-ai",
   "name": "GD AI",
   "developer": "Stevred",
-  "description": "An adaptive Geometry Dash learner with object-aware timing targets, duplicate-free experiment search, adaptive hold testing, and persistent retry state.",
+  "description": "A Geometry Dash learner with unique per-attempt timing experiments, release-gap mutations, and movement-stall recovery.",
   "tags": [
     "gameplay",
     "offline",
@@ -42,6 +42,12 @@
       "type": "bool",
       "name": "Adaptive hold experiments",
       "description": "Gradually tests longer input holds as attempts fail, while still forcing release periods so unexplored sections cannot hold forever.",
+      "default": true
+    },
+    "anti-stall-recovery": {
+      "type": "bool",
+      "name": "Anti-stall recovery",
+      "description": "Detects sustained near-zero horizontal movement and temporarily tests a different pulse pattern to escape repeated input loops.",
       "default": true
     }
   }

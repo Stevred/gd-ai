@@ -1,4 +1,4 @@
-// GD AI 6.5.0: object-aware learning with adaptive experiments. Search logic is in Search.hpp.
+// GD AI 6.6.0: release-gap search, per-attempt timing mutation, and stall recovery. Search logic is in Search.hpp.
 #include <Geode/Geode.hpp>
 #include <Geode/modify/CCScheduler.hpp>
 #include <Geode/modify/GJBaseGameLayer.hpp>
@@ -344,13 +344,20 @@ namespace ai {
         ++attempts;
         bool wasBeaten = search.beaten;
         places[step] = x;
-        bool better = search.end(step, completed, brain);
+        bool better = search.end(step, completed, brain, percent, bestPercent);
+        if (better) places[search.bestStep] = x;
         lesson = better ? "that path was better, keeping it"
             : fmt::format("ended at {:.1f}%, trying something else", percent);
-        bestPercent = std::max(bestPercent, completed ? 100.f : percent);
+        // Keep the accepted frontier stable until progress improves by at least
+        // 0.05 percentage points; tiny per-attempt pixel changes accumulate
+        // against the same target instead of moving the target every time.
+        if (better || completed)
+            bestPercent = std::max(bestPercent, completed ? 100.f : percent);
         if (completed && !wasBeaten && search.beaten)
             Notification::create("GD AI beat the level!", NotificationIcon::Success)->show();
-        if (better || completed || attempts % 10 == 0) save();
+        // Persist the tried-schedule fingerprints after every death so a restart
+        // cannot accidentally repeat the same failed timing experiment.
+        save();
     }
 
     // A red line in the level where the AI is currently stuck
@@ -398,9 +405,11 @@ namespace ai {
         if (!show) return;
 
         static_cast<CCLabelBMFont*>(node->getChildByID("text"))->setString(fmt::format(
-            "Best {:.1f}%   Attempt {}   speed {}x\nI see: {}\nTarget: {}\nI'm {}\nTechnique: {}\nMemory: wait {:.0f}%, press {:.0f}%\nExperiments: {}   duplicate skips: {}\nPractice checkpoint: {}\nLast: {}\n{} situations remembered",
+            "Best {:.1f}%   Attempt {}   speed {}x\nI see: {}\nTarget: {}\nI'm {}\nTechnique: {}\nMemory: wait {:.0f}%, press {:.0f}%\nExperiments: {}   duplicate skips: {}\nCandidate tick {} / {}   release gaps: {}\nStall recoveries: {}\nPractice checkpoint: {}\nLast: {}\n{} situations remembered",
             bestPercent, attempts + 1, speed, sight, targetInfo(), search.doing, search.technique,
             search.wait * 100, search.jump * 100, search.experimentCount(), search.duplicateCount(),
+            search.lastCandidateStart(), search.lastCandidateLength(), search.releaseGapCount(),
+            search.motionStallEvents(),
             checkpointPlaced ? fmt::format("{:.1f}%", checkpointTargetPercent) : "off / not set",
             lesson, brain.size()).c_str());
         // keep the bar under the text, however many lines it has
@@ -452,7 +461,8 @@ class $modify(GJBaseGameLayer) {
                 bool down = ai::search.down(
                     ai::step, ai::brain, [&] { return ai::sense(m_player1); },
                     Mod::get()->getSettingValue<bool>("object-aware-targets"),
-                    Mod::get()->getSettingValue<bool>("adaptive-holds"));
+                    Mod::get()->getSettingValue<bool>("adaptive-holds"),
+                    Mod::get()->getSettingValue<bool>("anti-stall-recovery"));
                 if (down != ai::held) { this->handleButton(down, 1, true); ai::held = down; }
                 ++ai::step;
             }
