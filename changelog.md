@@ -1,3 +1,12 @@
+# v3.0.0
+
+- Six techniques that it switches between when stuck
+- Remembers failed experiments between sessions
+- Saves more often, and when you pause
+- Adds newly seen situations even while following its path
+- Fixed the progress bar overlapping the text
+- "try" is now "Attempt"
+
 # v2.2.0
 
 - One shared memory (brain.txt) used on every level

@@ -155,7 +155,7 @@ namespace ai {
         bestPercent = std::max(bestPercent, completed ? 100.f : percent);
         if (completed && !wasBeaten && search.beaten)
             Notification::create("GD AI beat the level!", NotificationIcon::Success)->show();
-        if (better || completed || attempts % 25 == 0) save();
+        if (better || completed || attempts % 10 == 0) save();
     }
 
     // A red line in the level where the AI is currently stuck
@@ -190,6 +190,7 @@ namespace ai {
 
             auto back = CCLayerColor::create({0, 0, 0, 150}, 150.f, 6.f);
             back->setPosition({0.f, -62.f});
+            back->setID("back");
             node->addChild(back);
 
             auto fill = CCLayerColor::create({57, 231, 95, 255}, 0.f, 6.f);
@@ -202,9 +203,13 @@ namespace ai {
         if (!show) return;
 
         static_cast<CCLabelBMFont*>(node->getChildByID("text"))->setString(fmt::format(
-            "Best {:.1f}%   try {}   speed {}x\nI see: {}\nI'm {}\nMemory: wait {:.0f}% safe, jump {:.0f}% safe\nLast: {}\n{} situations remembered",
-            bestPercent, attempts + 1, speed, sight, search.doing,
+            "Best {:.1f}%   Attempt {}   speed {}x\nI see: {}\nI'm {}\nTechnique: {}\nMemory: wait {:.0f}% safe, jump {:.0f}% safe\nLast: {}\n{} situations remembered",
+            bestPercent, attempts + 1, speed, sight, search.doing, search.technique,
             search.wait * 100, search.jump * 100, lesson, brain.table.size()).c_str());
+        // keep the bar under the text, however many lines it has
+        float y = -node->getChildByID("text")->getScaledContentSize().height - 10.f;
+        node->getChildByID("back")->setPositionY(y);
+        node->getChildByID("fill")->setPositionY(y);
         node->getChildByID("fill")->setContentSize({1.5f * std::clamp(bestPercent, 0.f, 100.f), 6.f});
     }
 }
@@ -282,6 +287,7 @@ class $modify(PlayLayer) {
 class $modify(AIPauseLayer, PauseLayer) {
     void customSetup() {
         PauseLayer::customSetup();
+        if (ai::on()) ai::save();  // so quitting from here loses nothing
         auto menu = CCMenu::create();
         menu->setPosition({0.f, 0.f});
         this->addChild(menu, 100);

@@ -51,6 +51,7 @@ public:
     int bestStep = 0, stuck = 0;
     bool beaten = false;
     char const* doing = "starting";
+    char const* technique = "none yet";
     float wait = 0.5f, jump = 0.5f;  // what memory last said
 
     void clear() { *this = Search(); }
@@ -61,7 +62,8 @@ public:
         watching = watch;
         held = choice = false;
         skip = -1;
-        forced = {-1, 0};
+        forced.clear();
+        technique = "following the path";
         cut = 1 << 30;
         if (watch) return;
         if (beaten && !best.empty()) {  // can it win with one jump fewer?
@@ -71,14 +73,36 @@ public:
             else best[i].start = std::max(0, best[i].start + pick(-12, 12));
             return;
         }
+        // stuck: switch to another technique every 25 attempts
+        int kind = stuck < 30 ? 0 : 1 + (stuck - 30) / 25 % 5;
+        char const* names[] = {"one new jump", "two new jumps", "long holds",
+            "rethinking further back", "moving an old jump", "dropping an old jump"};
+        technique = names[kind];
         int window = 120 + std::min(stuck * 8, 960);
-        for (int i = 0; i < 100; ++i) {
+        for (int i = 0; i < 200; ++i) {
+            forced.clear();
+            skip = -1;
+            if (!original.empty()) { best = original; original.clear(); }
             cut = std::max(0, bestStep - pick(40, window));
-            if (stuck > 30 && pick(0, 7) == 0) cut = pick(0, bestStep);  // rethink an early part
+            if (kind == 3) cut = pick(0, bestStep);
             int const lengths[] = {4, 8, 24, 48, 120};
-            forced = {pick(cut, std::max(cut, bestStep) + 30), lengths[pick(0, 4)]};
-            uint64_t id = (uint64_t(cut) << 40) ^ (uint64_t(forced.start) << 10) ^ forced.length;
-            if (tried.insert(id).second) return;  // never the same experiment twice
+            for (int n = 0; n < (kind == 1 ? 2 : 1); ++n) {
+                int length = kind == 2 ? 24 * pick(5, 20) : lengths[pick(0, 4)];
+                forced.push_back({pick(cut, std::max(cut, bestStep) + 30), length});
+            }
+            uint64_t id = kind;
+            if (kind >= 4 && !best.empty()) {
+                int n = pick(0, static_cast<int>(best.size()) - 1);
+                cut = std::max(cut, best[n].start + best[n].length + 30);
+                if (kind == 4) {
+                    original = best;
+                    best[n].start = std::max(0, best[n].start + pick(-24, 24));
+                    id = id * 1000003 + best[n].start;
+                } else skip = n;
+                id = id * 1000003 + n;
+            }
+            for (auto const& p : forced) id = (id * 1000003 + p.start) * 1000003 + p.length;
+            if (tried.insert(id).second) return;  // it failed before: pick something else
         }
         tried.clear();
     }
@@ -100,14 +124,19 @@ public:
                 jump = brain.score(key, true);
                 choice = jump > wait + 0.03f;
                 doing = choice ? "memory says jump" : "memory says wait";
-                if (pick(0, 99) == 0) { choice = !choice; doing = "curious, trying the opposite"; }
+                // curious now and then, but not about things that clearly failed
+                if (pick(0, 99) == 0 && (choice ? wait : jump) > 0.2f) {
+                    choice = !choice;
+                    doing = "curious, trying the opposite";
+                }
                 seen.push_back({step, key, choice});
             }
             press = choice;
-            if (step >= forced.start && step < forced.start + forced.length) {
-                press = true;
-                doing = "testing a new jump";
-            }
+            for (auto const& f : forced)
+                if (step >= f.start && step < f.start + f.length) {
+                    press = true;
+                    doing = "testing a new jump";
+                }
         }
         if (press && !held) run.push_back({step, 1});
         else if (press) run.back().length = step - run.back().start + 1;
@@ -120,7 +149,9 @@ public:
         for (auto const& s : seen) {
             bool died = !completed && s.step > step - 60;
             // replayed moments were already learned, so only count new ground and crashes
-            if (died || completed || s.step >= std::min(cut, bestStep)) brain.learn(s.key, s.press, !died);
+            bool unknown = !brain.table.count(s.key.exact);
+            if (died || completed || unknown || s.step >= std::min(cut, bestStep))
+                brain.learn(s.key, s.press, !died);
         }
         bool better = completed ? (!beaten || run.size() < (original.empty() ? best : original).size()) : (!beaten && step > bestStep + 2);
         if (watching && !completed) beaten = false;
@@ -135,6 +166,8 @@ public:
         auto const& best = original.empty() ? this->best : original;
         out << bestStep << ' ' << beaten << ' ' << best.size() << '\n';
         for (auto const& p : best) out << p.start << ' ' << p.length << '\n';
+        out << tried.size() << '\n';
+        for (auto id : tried) out << id << '\n';
     }
     bool read(std::istream& in) {
         clear();
@@ -143,6 +176,9 @@ public:
         best.resize(n);
         for (auto& p : best)
             if (!(in >> p.start >> p.length)) { clear(); return false; }
+        uint64_t id;
+        if (in >> n)  // experiments that already failed (not in 2.2 files)
+            while (n-- > 0 && in >> id) tried.insert(id);
         return true;
     }
     // progress saved by version 2.0: death next wentBack beaten count, then 4 numbers per jump
@@ -162,7 +198,7 @@ private:
     std::vector<Seen> seen;
     std::set<uint64_t> tried;
     std::mt19937 rng{std::random_device{}()};
-    Press forced{-1, 0};
+    std::vector<Press> forced;
     int cut = 0, skip = -1;
     bool watching = false, held = false, choice = false;
     int pick(int a, int b) { return std::uniform_int_distribution<int>(a, std::max(a, b))(rng); }
