@@ -10,6 +10,7 @@
 #include <random>
 #include <sstream>
 #include <string>
+#include <vector>
 
 using namespace geode::prelude;
 
@@ -17,6 +18,7 @@ namespace ai {
     bool on = false, used = false, dead = false, won = false, restart = false, held = false;
     int speed = 1;
     std::string best, now;   // one '0' or '1' for every physics step
+    std::string plan;        // what this attempt copies: the best run, sometimes minus one jump
     std::string level;       // file name of the level that `best` belongs to
     int keep = 0;            // how many steps of `best` this attempt copies
     int attempts = 0, fails = 0;
@@ -54,9 +56,18 @@ namespace ai {
         in >> won >> bestPercent >> attempts >> best;
     }
 
+    // Where each press in a run starts
+    std::vector<size_t> presses(std::string const& run) {
+        std::vector<size_t> starts;
+        for (size_t i = 0; i < run.size(); ++i)
+            if (run[i] == '1' && (i == 0 || run[i - 1] == '0')) starts.push_back(i);
+        return starts;
+    }
+
     // Called at the start of every attempt
     void begin() {
         now.clear();
+        plan = best;
         dead = false;
         used = on;
         decisionLeft = 0;
@@ -64,20 +75,33 @@ namespace ai {
         // Redo the end of the best run. The longer it is stuck, the further back it may go.
         int back = between(12, std::min(120 + fails * 3, 1500));
         keep = won ? static_cast<int>(best.size()) : std::max(0, static_cast<int>(best.size()) - back);
+        // Now and then, leave one jump out of the whole run to find out if it was needed
+        auto starts = presses(best);
+        if (!won && !starts.empty() && between(1, 6) == 1) {
+            for (size_t i = starts[between(0, static_cast<int>(starts.size()) - 1)];
+                 i < plan.size() && plan[i] == '1'; ++i)
+                plan[i] = '0';
+            keep = static_cast<int>(plan.size());
+        }
         // A different style each attempt: few or many presses, short or long holds
-        static constexpr int chances[] = {3, 7, 14, 30};
-        static constexpr int holds[] = {2, 6, 14, 30};
+        static constexpr int chances[] = {20, 50, 90, 150};
         pressChance = chances[between(0, 3)];
-        longestHold = holds[between(0, 3)];
+        longestHold = between(0, 3);
     }
 
-    // Should the button be down on this physics step?
-    bool decide() {
+    // Should the button be down on this physics step? `flying` means ship, wave or swing.
+    bool decide(bool flying) {
         size_t step = now.size();
-        if (step < static_cast<size_t>(keep) && step < best.size()) return best[step] == '1';
+        if (step < static_cast<size_t>(keep) && step < plan.size()) return plan[step] == '1';
         if (decisionLeft <= 0) {
-            if (wanted) { wanted = false; decisionLeft = between(1, longestHold) * 3; }
-            else if (between(1, 100) <= pressChance) { wanted = true; decisionLeft = between(1, longestHold) * 3; }
+            static constexpr int tapHolds[] = {2, 4, 8, 16};
+            static constexpr int flyHolds[] = {4, 8, 16, 30};
+            int hold = between(1, flying ? flyHolds[longestHold] : tapHolds[longestHold]) * 3;
+            if (wanted) { wanted = false; decisionLeft = flying ? hold : 6; }
+            else if (between(1, 1000) <= (flying ? pressChance * 4 : pressChance)) {
+                wanted = true;
+                decisionLeft = hold;
+            }
             else decisionLeft = 3;
         }
         --decisionLeft;
@@ -97,6 +121,11 @@ namespace ai {
             fails = 0;
             save();
         } else {
+            // Got just as far with fewer presses: keep the tidier run
+            if (now.size() == best.size() && presses(now).size() < presses(best).size()) {
+                best = now;
+                save();
+            }
             if (won) won = false;  // the winning replay failed, so keep searching
             ++fails;
             if (attempts % 25 == 0) save();
@@ -104,19 +133,35 @@ namespace ai {
     }
 
     void label(PlayLayer* pl) {
-        auto text = static_cast<CCLabelBMFont*>(pl->getChildByID("ai-text"_spr));
-        if (!text) {
-            text = CCLabelBMFont::create("", "bigFont.fnt");
-            text->setID("ai-text"_spr);
+        auto panel = pl->getChildByID("ai-panel"_spr);
+        if (!panel) {
+            panel = CCNode::create();
+            panel->setID("ai-panel"_spr);
+            panel->setPosition({5.f, CCDirector::get()->getWinSize().height - 5.f});
+            pl->addChild(panel, 1000);
+
+            auto text = CCLabelBMFont::create("", "bigFont.fnt");
+            text->setID("text");
             text->setAnchorPoint({0.f, 1.f});
             text->setScale(0.35f);
-            text->setPosition({5.f, CCDirector::get()->getWinSize().height - 5.f});
-            pl->addChild(text, 1000);
+            panel->addChild(text);
+
+            auto back = CCLayerColor::create({0, 0, 0, 150}, 150.f, 7.f);
+            back->setPosition({0.f, -36.f});
+            panel->addChild(back);
+
+            auto fill = CCLayerColor::create({57, 231, 95, 255}, 0.f, 7.f);
+            fill->setID("fill");
+            fill->setPosition({0.f, -36.f});
+            panel->addChild(fill);
         }
         bool show = on && Mod::get()->getSettingValue<bool>("show-info");
-        text->setVisible(show);
-        if (show) text->setString(fmt::format("AI {}x  try {}  best {:.1f}%{}",
-            speed, attempts + 1, bestPercent, won ? "  BEATEN" : "").c_str());
+        panel->setVisible(show);
+        if (!show) return;
+        static_cast<CCLabelBMFont*>(panel->getChildByID("text"))->setString(fmt::format(
+            "Learned {:.1f}% of this level{}\nTry {}   stuck for {}   jumps {}   speed {}x",
+            bestPercent, won ? " - BEATEN" : "", attempts + 1, fails, presses(best).size(), speed).c_str());
+        panel->getChildByID("fill")->setContentSize({1.5f * std::clamp(bestPercent, 0.f, 100.f), 7.f});
     }
 }
 
@@ -141,7 +186,8 @@ class $modify(GJBaseGameLayer) {
         auto pl = PlayLayer::get();
         if (ai::on && pl && static_cast<GJBaseGameLayer*>(pl) == this && !isHalfTick
             && !ai::dead && !pl->m_player1->m_isDead) {
-            bool down = ai::decide();
+            auto player = pl->m_player1;
+            bool down = ai::decide(player->m_isShip || player->m_isDart || player->m_isSwing);
             if (down != ai::held) { this->handleButton(down, 1, true); ai::held = down; }
             ai::now += down ? '1' : '0';
         }
