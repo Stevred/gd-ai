@@ -1,3 +1,14 @@
+# v2.2.0
+
+- One shared memory (brain.txt) used on every level
+- Panel shows what the AI sees and thinks
+- Every attempt tests something different
+- After winning, looks for a path with fewer jumps
+- Carries over 2.0 level progress
+- Rough memory helps in situations not seen in detail
+- After winning, also tries moving jumps slightly
+- Fixed: Forget could erase the shared memory
+
 # v2.0.0
 
 - New learning method: no random presses, one tested jump at a time

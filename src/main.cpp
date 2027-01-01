@@ -20,6 +20,11 @@ namespace ai {
     Mode mode = Mode::Off;
     bool used = false, over = false, restart = false, held = false;
     int speed = 1, step = 0, attempts = 0;
+    gdai::Brain brain;  // shared by every level
+    bool brainLoaded = false;
+    struct Thing { float x, y; int type; };
+    std::vector<Thing> things;  // this level's objects, sorted left to right
+    std::string sight = "nothing yet", lesson = "no crashes yet";
     float bestPercent = 0.f;
     gdai::Search search;
     std::map<int, float> places;  // where in the level a run that ended on a given step was
@@ -29,20 +34,37 @@ namespace ai {
 
     std::string nameOf(PlayLayer* pl) {
         int id = pl->m_level->m_levelID.value();
-        if (id > 0) return fmt::format("{}.v2.txt", id);
+        if (id > 0) return fmt::format("{}.v3.txt", id);
         std::string name = "local_";
         for (char c : std::string(pl->m_level->m_levelName))
             name += std::isalnum(static_cast<unsigned char>(c)) ? c : '_';
-        return name + ".v2.txt";
+        return name + ".v3.txt";
+    }
+
+    void put(std::string const& name, std::string const& text) {
+        if (!geode::utils::file::writeString(Mod::get()->getSaveDir() / name, text))
+            log::warn("Could not save {}", name);
+    }
+
+    // must happen before any save, or an unread memory file would be overwritten
+    void loadBrain() {
+        if (brainLoaded) return;
+        brainLoaded = true;
+        if (auto memory = geode::utils::file::readString(Mod::get()->getSaveDir() / "brain.txt")) {
+            std::istringstream in(std::move(memory).unwrap());
+            brain.read(in);
+        }
     }
 
     void save() {
         if (level.empty()) return;
-        std::ostringstream out;
+        loadBrain();
+        std::ostringstream out, memory;
         out << bestPercent << ' ' << attempts << '\n';
         search.write(out);
-        auto result = geode::utils::file::writeString(Mod::get()->getSaveDir() / level, out.str());
-        if (!result) log::warn("Could not save what the AI learned on this level");
+        put(level, out.str());
+        brain.write(memory);
+        put("brain.txt", memory.str());
     }
 
     void load(PlayLayer* pl) {
@@ -51,10 +73,62 @@ namespace ai {
         places.clear();
         bestPercent = 0.f;
         attempts = 0;
-        auto result = geode::utils::file::readString(Mod::get()->getSaveDir() / level);
-        if (!result) return;  // nothing saved for this level yet
+        auto dir = Mod::get()->getSaveDir();
+        loadBrain();
+        things.clear();
+        for (auto object : CCArrayExt<GameObject*>(pl->m_objects)) {
+            if (object->m_objectType == GameObjectType::Decoration) continue;
+            things.push_back({object->getPositionX(), object->getPositionY(),
+                static_cast<int>(object->m_objectType)});
+        }
+        std::sort(things.begin(), things.end(), [](auto& a, auto& b) { return a.x < b.x; });
+
+        bool old = false;
+        auto result = geode::utils::file::readString(dir / level);
+        if (!result) {  // bring over progress from version 2.0
+            result = geode::utils::file::readString(dir / (level.substr(0, level.size() - 7) + ".v2.txt"));
+            old = true;
+        }
+        if (!result) return;
         std::istringstream in(std::move(result).unwrap());
-        if (in >> bestPercent >> attempts) search.read(in);
+        if (!(in >> bestPercent >> attempts)) return;
+        if (old) search.readOld(in);
+        else search.read(in);
+    }
+
+    // Describes the moment: the player's state and the two nearest objects ahead
+    gdai::Key sense(PlayerObject* p) {
+        uint64_t key = 1469598103934665603ull;
+        auto add = [&](int v) { key = (key ^ static_cast<uint64_t>(v + 1000)) * 1099511628211ull; };
+        add(p->m_isShip); add(p->m_isBall); add(p->m_isBird); add(p->m_isDart);
+        add(p->m_isRobot); add(p->m_isSpider); add(p->m_isSwing);
+        add(p->m_isUpsideDown); add(p->m_isOnGround);
+        add(std::clamp(static_cast<int>(p->m_yVelocity / 4), -3, 3));
+        add(static_cast<int>(p->m_playerSpeed * 10));
+        uint64_t rough = 88172645463325252ull;
+        auto addRough = [&](int v) { rough = (rough ^ static_cast<uint64_t>(v + 1000)) * 1099511628211ull; };
+        addRough(p->m_isShip + 2 * p->m_isBall + 4 * p->m_isBird + 8 * p->m_isDart
+            + 16 * p->m_isRobot + 32 * p->m_isSpider + 64 * p->m_isSwing);
+        addRough(p->m_isUpsideDown); addRough(p->m_isOnGround);
+        float x = p->getPositionX(), y = p->getPositionY();
+        auto it = std::lower_bound(things.begin(), things.end(), x - 15.f,
+            [](Thing const& t, float v) { return t.x < v; });
+        int found = 0;
+        sight = "clear ahead";
+        for (; it != things.end() && it->x < x + 300.f && found < 2; ++it) {
+            if (std::abs(it->y - y) > 120.f) continue;
+            add(static_cast<int>((it->x - x) / 20.f));
+            add(static_cast<int>((it->y - y) / 30.f));
+            add(it->type);
+            if (found++ == 0) {
+                addRough(it->type);
+                addRough(static_cast<int>((it->x - x) / 30.f));
+                std::string what = it->type == 0 ? "block" : it->type == 2 ? "hazard"
+                    : fmt::format("object type {}", it->type);
+                sight = fmt::format("{} {:.0f} blocks ahead", what, std::max(0.f, it->x - x) / 30.f);
+            }
+        }
+        return {key, rough};
     }
 
     // Called at the start of every attempt
@@ -75,7 +149,9 @@ namespace ai {
         ++attempts;
         bool wasBeaten = search.beaten;
         places[step] = x;
-        bool better = search.end(step, completed);
+        bool better = search.end(step, completed, brain);
+        lesson = better ? "that path was better, keeping it"
+            : fmt::format("ended at {:.1f}%, trying something else", percent);
         bestPercent = std::max(bestPercent, completed ? 100.f : percent);
         if (completed && !wasBeaten && search.beaten)
             Notification::create("GD AI beat the level!", NotificationIcon::Success)->show();
@@ -91,7 +167,7 @@ namespace ai {
             pl->m_objectLayer->addChild(red, 10000);
             line = red;
         }
-        auto place = places.find(search.death);
+        auto place = places.find(search.bestStep);
         bool show = on() && !search.beaten && place != places.end()
             && Mod::get()->getSettingValue<bool>("show-marker");
         line->setVisible(show);
@@ -113,28 +189,22 @@ namespace ai {
             node->addChild(text);
 
             auto back = CCLayerColor::create({0, 0, 0, 150}, 150.f, 6.f);
-            back->setPosition({0.f, -44.f});
+            back->setPosition({0.f, -62.f});
             node->addChild(back);
 
             auto fill = CCLayerColor::create({57, 231, 95, 255}, 0.f, 6.f);
             fill->setID("fill");
-            fill->setPosition({0.f, -44.f});
+            fill->setPosition({0.f, -62.f});
             node->addChild(fill);
         }
         bool show = on() && Mod::get()->getSettingValue<bool>("show-info");
         node->setVisible(show);
         if (!show) return;
 
-        std::string doing;
-        if (search.beaten) doing = "Level beaten, replaying it";
-        else if (mode == Mode::Watch) doing = "Watching what it knows";
-        else doing = fmt::format("Testing jump {}: idea {} of {}",
-            search.presses.size() + 1, search.next, search.testCount());
-
         static_cast<CCLabelBMFont*>(node->getChildByID("text"))->setString(fmt::format(
-            "Learned {:.1f}% of this level\n{}\nTry {}   jumps known {}   speed {}x\nWent back {}   replay errors {}",
-            bestPercent, doing, attempts + 1, search.presses.size(), speed,
-            search.wentBack, search.mismatches).c_str());
+            "Best {:.1f}%   try {}   speed {}x\nI see: {}\nI'm {}\nMemory: wait {:.0f}% safe, jump {:.0f}% safe\nLast: {}\n{} situations remembered",
+            bestPercent, attempts + 1, speed, sight, search.doing,
+            search.wait * 100, search.jump * 100, lesson, brain.table.size()).c_str());
         node->getChildByID("fill")->setContentSize({1.5f * std::clamp(bestPercent, 0.f, 100.f), 6.f});
     }
 }
@@ -161,7 +231,7 @@ class $modify(GJBaseGameLayer) {
         auto pl = PlayLayer::get();
         if (ai::on() && pl && static_cast<GJBaseGameLayer*>(pl) == this && !isHalfTick
             && !ai::over && !pl->m_player1->m_isDead) {
-            bool down = ai::search.down(ai::step);
+            bool down = ai::search.down(ai::step, ai::brain, [&] { return ai::sense(m_player1); });
             if (down != ai::held) { this->handleButton(down, 1, true); ai::held = down; }
             ++ai::step;
         }
@@ -263,7 +333,7 @@ class $modify(AIPauseLayer, PauseLayer) {
     }
 
     void onForget(CCObject*) {
-        geode::createQuickPopup("Forget level", "Clear everything the AI learned on this level?",
+        geode::createQuickPopup("Forget level", "Clear this level's path? Shared memory is kept.",
             "Cancel", "Forget", [](FLAlertLayer*, bool yes) {
                 auto pl = PlayLayer::get();
                 if (!yes || !pl) return;
