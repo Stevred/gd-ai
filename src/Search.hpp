@@ -42,6 +42,8 @@ struct Sight {
     // Runtime-only position. It is intentionally not part of the neural input or
     // the saved lesson key; it is used to estimate how many ticks remain to a hazard.
     float worldX = 0.f;
+    float worldY = 0.f;
+    bool positionKnown = false;
     float verticalVelocity = 0.f; // positive means rising relative to gravity
 
     void setMotion(int mode, float velocity) {
@@ -356,6 +358,10 @@ public:
         brainReleaseTicks = 0;
         lastBrainWasFlying = false;
         lastBrainMode = Cube;
+        haveGroundSample = false;
+        previousGrounded = false;
+        jumpWasObserved = false;
+        observedJumpStart = -1;
         lastControlMode = -1;
         modeSwitchReleaseUntil = -1;
         motionProbeStep = -1;
@@ -442,7 +448,12 @@ public:
         // section, do not replay cube's wait/jump decisions as though ship physics
         // were already known. Start mode-aware learning immediately in that mode.
         bool knownPath = watching || beaten
-            || (step <= replayUntil && hasModeSchedule);
+            || (step <= replayUntil && hasModeSchedule)
+            // An edited candidate can intentionally contain no presses (for
+            // example, testing removal of the only same-height jump). It must
+            // still replay as an empty schedule instead of falling back to the
+            // neural policy and silently reintroducing the removed input.
+            || !original.empty() || !forced.empty() || !released.empty();
         if (knownPath) {
             doing = beaten ? "replaying the winning path" : "replaying the candidate path";
             for (auto& p : best) {
@@ -461,6 +472,7 @@ public:
             if (step % 4 == 0) {
                 Sight key = sense();
                 updateTargetEstimate(step, key, objectAwareTargets);
+                observeJumpLanding(step, key, effectiveMode);
                 seen.push_back({step, key, press});
             }
         } else {
@@ -635,6 +647,7 @@ public:
         if (better) {
             best = mergeSegment(run);
             bestStep = std::max(bestStep, step);
+            sameHeightActions.clear(); // observations belonged to the old frontier
             stuck = 0;
             tried.clear();
             clearRetryCandidate();
@@ -838,6 +851,10 @@ private:
     int stallEvents = 0;
     bool watching = false, held = false, choice = false;
     int brainHoldTicks = 0, brainReleaseTicks = 0;
+    bool haveGroundSample = false, previousGrounded = false, jumpWasObserved = false;
+    float previousGroundY = 0.f, observedTakeoffY = 0.f;
+    int observedJumpStart = -1;
+    std::vector<int> sameHeightActions;
     bool lastBrainWasFlying = false;
     int lastBrainMode = Cube;
 
@@ -944,6 +961,44 @@ private:
         return hash;
     }
 
+    void observeJumpLanding(int step, Sight const& s, int mode) {
+        // Cube jump arcs can be judged by same-height landing.
+        // A same-height landing is a candidate for removal, not proof that the
+        // jump was unnecessary: the next attempt must validate the removal.
+        if (mode != Cube || !s.positionKnown) return;
+        bool grounded = s.ground();
+        if (!haveGroundSample) {
+            haveGroundSample = true;
+            previousGrounded = grounded;
+            if (grounded) previousGroundY = s.worldY;
+            return;
+        }
+        if (previousGrounded && !grounded) {
+            observedTakeoffY = previousGroundY;
+            observedJumpStart = -1;
+            int nearest = 1000000;
+            for (auto const& p : best) {
+                if (p.mode >= 0 && p.mode != mode) continue;
+                int distance = step < p.start ? p.start - step
+                    : step >= p.start + p.length ? step - (p.start + p.length - 1) : 0;
+                if (distance < nearest && distance <= 48) {
+                    nearest = distance;
+                    observedJumpStart = p.start;
+                }
+            }
+            jumpWasObserved = true;
+        } else if (!previousGrounded && grounded && jumpWasObserved) {
+            if (std::abs(s.worldY - observedTakeoffY) <= 5.f && observedJumpStart >= 0) {
+                if (std::find(sameHeightActions.begin(), sameHeightActions.end(), observedJumpStart)
+                    == sameHeightActions.end()) sameHeightActions.push_back(observedJumpStart);
+            }
+            jumpWasObserved = false;
+            observedJumpStart = -1;
+        }
+        if (grounded) previousGroundY = s.worldY;
+        previousGrounded = grounded;
+    }
+
     void updateTargetEstimate(int step, Sight const& s, bool objectAware) {
         auto target = s.nearestTarget(objectAware);
         float dx = target.dx;
@@ -960,7 +1015,13 @@ private:
                 int lead = target.kind <= 1 ? 28
                     : target.kind <= 3 ? 18
                     : target.kind == 6 ? 14 : 8;
-                int proposed = std::max(step, step + eta - lead);
+                // Keep the predicted *decision tick* even after it moves into the past.
+                // Clamping it to `step` made the target creep forward as the obstacle
+                // approached: once the object entered the nearest grid column, every
+                // sample replaced the useful early timing with the current (too-late)
+                // tick. The next attempt starts from the beginning, so a past target
+                // is still a valid point to mutate in the replayed schedule.
+                int proposed = step + eta - lead;
                 if (proposed <= step + 480) {
                     attemptTargetStep = proposed;
                     attemptTargetKind = target.kind;
@@ -1002,10 +1063,13 @@ private:
         // 6.7.0: every death produces a genuinely different effective control
         // schedule. First split existing long holds with an explicit release;
         // otherwise inject a timed tap around the last known failure point.
+        // 240 physics ticks = 1 second. Start with +/-0.1s timing jumps
+        // instead of spending early attempts on 1-4 tick nudges, then refine.
+        // Positive offsets deliberately test later clicks first.
         static constexpr int offsets[] = {
-            0, -8, 8, -4, 4, -16, 16, -24, 24, -32, 32, -48, 48,
-            -64, 64, -80, 80, -96, 96, -128, 128, -160, 160,
-            -220, 220, -280, 280, -360, 360, -440, 440
+            24, -24, 48, -48, 72, -72, 96, -96, 120, -120,
+            0, 12, -12, 36, -36, 8, -8, 16, -16, 32, -32,
+            64, -64, 80, -80, 128, -128, 160, -160, 220, -220, 280, -280
         };
         static constexpr int durations[] = {
             1, 2, 3, 4, 5, 6, 8, 10, 12, 16, 20, 24, 32, 40,
@@ -1015,7 +1079,7 @@ private:
         int target = frontierTargetStep >= anchorStep
             && (frontierTargetMode < 0 || frontierTargetMode == frontierMode)
             ? frontierTargetStep
-            : std::max(anchorStep, bestStep - 24);
+            : std::max(anchorStep, bestStep - 48);
         int ordinal = experiments;
         int controlMode = std::clamp(frontierMode, 0, MODE_COUNT - 1);
         int action = nearestAction(target, 480, controlMode);
@@ -1037,6 +1101,35 @@ private:
         int mode = ordinal % 5;
         bool continuousFlight = controlMode == Ship || controlMode == Wave || controlMode == Swing;
         const std::vector<Press> baselineBest = best;
+        // Claude's requested "only jump when needed" test: if telemetry saw a
+        // cube jump return to its takeoff height, try a separate candidate with
+        // that exact input removed. Keep it experimental; only accept it if the
+        // next run actually improves progress.
+        if (controlMode == Cube && !sameHeightActions.empty()) {
+            for (auto it = sameHeightActions.begin(); it != sameHeightActions.end();) {
+                auto found = std::find_if(baselineBest.begin(), baselineBest.end(),
+                    [&](Press const& p) { return p.start == *it && (p.mode < 0 || p.mode == Cube); });
+                if (found == baselineBest.end()) { it = sameHeightActions.erase(it); continue; }
+                std::vector<Press> reduced = baselineBest;
+                int removedStart = found->start;
+                reduced.erase(reduced.begin() + std::distance(baselineBest.begin(), found));
+                uint64_t id = candidateFingerprint(reduced, {}, {});
+                it = sameHeightActions.erase(it);
+                if (id != candidateFingerprint(baselineBest, {}, {}) && tried.insert(id).second) {
+                    best = std::move(reduced);
+                    original = baselineBest;
+                    candidateStart = removedStart;
+                    candidateLength = found->length;
+                    candidateMode = 3;
+                    cut = std::max(anchorStep, removedStart - 2);
+                    ++experiments;
+                    technique = "testing removal of a same-height jump";
+                    doing = "validating a shorter jump path";
+                    snapshotCandidate();
+                    return;
+                }
+            }
+        }
         std::vector<Press> candidate = baselineBest;
         std::vector<Press> onWindows;
         std::vector<Press> offWindows;
@@ -1053,7 +1146,7 @@ private:
             int d = offsets[j] * (1 + (attempt / static_cast<int>(std::size(offsets))));
             d = std::clamp(d, -480, 480);
             changedStart = std::clamp(target + d, anchorStep,
-                std::max(anchorStep, bestStep + 240));
+                std::max(anchorStep, bestStep - 1));
             changedLength = durations[(ordinal * 7 + attempt * 5) % static_cast<int>(std::size(durations))];
             int thisMode = (mode + attempt / 3) % 5;
 
@@ -1114,9 +1207,11 @@ private:
             else if ((hasHoldAtTarget || (coveringIndex >= 0 && attempt % 3 == 0))
                 && (thisMode == 0 || thisMode == 3 || attempt == 0)) {
                 auto const& hold = baselineBest[coveringIndex];
-                int gapStart = std::clamp(changedStart, hold.start + 1,
-                    std::max(hold.start + 1, hold.start + hold.length - 2));
-                int maxGap = std::max(2, std::min(48, hold.start + hold.length - gapStart));
+                int latestUsefulGap = std::max(hold.start + 1,
+                    std::min(hold.start + hold.length - 2, bestStep - 24));
+                int gapStart = std::clamp(changedStart, hold.start + 1, latestUsefulGap);
+                int maxGap = std::max(2, std::min({48, hold.start + hold.length - gapStart,
+                    std::max(2, bestStep - gapStart - 1)}));
                 int gap = std::clamp(6 + ((ordinal * 7 + attempt * 11) % maxGap), 2, maxGap);
                 offWindows.push_back({gapStart, gap, controlMode});
                 if (thisMode == 3 || ordinal % 2 == 1) {

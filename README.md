@@ -1,6 +1,6 @@
-# GD AI 6.7.0
+# GD AI 6.8.0
 
-GD AI learns Geometry Dash levels through repeated attempts and mode-aware input experiments. The 6.7 release adds separate sensory features and timing strategies for all eight classic player modes, visual ship/wave steering, and a compact HUD.
+GD AI learns Geometry Dash levels through repeated attempts and mode-aware input experiments. Version 6.8 keeps the eight-mode learner and adds coarser timing exploration, same-height jump-removal experiments, and an obstacle target that does not drift forward into the collision tick.
 
 ## Install
 
@@ -15,9 +15,13 @@ g++ -std=c++23 -O2 -Wall -Wextra -Wpedantic tests/search_tests.cpp -o gdai-searc
 ./gdai-search-tests
 ```
 
-## What's new in 6.7.0
+## What's new in 6.8.0
 
 - Eight distinct mode inputs: cube, ship, ball, UFO, wave, robot, spider, and swing.
+- Fixed obstacle decision targets creeping forward to the current tick as hazards approached. The predicted earlier decision tick is retained, allowing the next attempt to change the jump before the collision instead of experimenting at the death point.
+- Reordered the early timing sweep to test later and earlier inputs in 24-tick (0.1-second) increments before spending attempts on tiny adjustments. Candidate timing and release gaps are bounded so the changed input can execute before the known failure frontier.
+- Added same-height landing observation for cube jumps. When a jump returns to its takeoff height, the learner proposes a separate candidate with that jump removed; it only keeps the removal if the next attempt proves better progress.
+- Kept the broader search across hold lengths, release gaps, paired pulses, and input removal so repeated failures can explore different effective schedules rather than replaying the same one.
 - Vertical-velocity bins so the shared learner can tell whether the player is rising or falling and by how much.
 - Mode-tagged press intervals. A cube action is not replayed in a ship section.
 - Four-tick release after portal transitions, preventing stale holds from carrying into new physics.
@@ -38,7 +42,7 @@ g++ -std=c++23 -O2 -Wall -Wextra -Wpedantic tests/search_tests.cpp -o gdai-searc
 
 ## Limitations
 
-The visual controller uses the level's static object list and the player's current vertical motion; it is not a full physics simulator. Moving objects, complex triggers, dual-player sections, and custom mechanics can still require manual testing or remain difficult. Ship/wave safe-lane steering is a heuristic and should be tested at 1x before using faster speeds. The mod marks AI attempts as test-mode play, so they do not earn normal completion credit.
+The visual controller uses the level's static object list and the player's current vertical motion; it is not a full physics simulator. Same-height jump removal is a hypothesis tested by a real retry, not a guarantee that every same-height jump was unnecessary. The search currently runs on the CPU; it does not include a CUDA/OpenCL GPU backend. Moving objects, complex triggers, dual-player sections, and custom mechanics can still require manual testing or remain difficult. Ship/wave safe-lane steering is a heuristic and should be tested at 1x before using faster speeds. The mod marks AI attempts as test-mode play, so they do not earn normal completion credit.
 
 ## License
 

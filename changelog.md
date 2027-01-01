@@ -1,5 +1,14 @@
 # Changelog
 
+## 6.8.0
+- Fixed predictive obstacle timing: the estimated decision tick is no longer clamped to the current tick when a hazard gets close. This prevents the target from creeping forward into the collision itself and keeps earlier, actionable timing available for the next attempt.
+- Reordered early timing experiments to test later/earlier clicks in 24-tick (0.1-second) steps before refining with smaller offsets.
+- Bound candidate starts and release gaps to the known playable window so a changed input can actually execute before the previous failure frontier.
+- Added same-height landing observation for cube jumps. If a jump returns to its takeoff height, the next candidate removes that input and validates the shorter route in a real retry; failed removals are not accepted.
+- Added regression tests for later-click timing and same-height jump-removal proposals, while retaining the existing mode-aware search tests.
+- Kept the existing 6.7 save layout and mode-tagged path data compatible; no save migration is required.
+- GPU acceleration is not included; search remains CPU-based and does not claim CUDA/OpenCL support.
+
 ## 6.7.0
 - Added eight separate player-mode features: cube, ship, ball, UFO, wave, robot, spider, and swing, plus four vertical-velocity bins.
 - Tag every newly learned press interval with the mode it was learned in; saved intervals from cube no longer continue as ship controls after a mode portal.

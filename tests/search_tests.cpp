@@ -19,6 +19,28 @@ static void testNearestTarget() {
     assert(s.nearestHazardDx() >= 40.f);
 }
 
+
+static void testHazardDecisionTargetDoesNotCreepToCollision() {
+    Brain brain;
+    Search search;
+    search.begin(false);
+    // A stationary hazard at x=200; the player advances 2 units per tick.
+    // Once the hazard is close, its predicted decision tick should remain
+    // earlier than the current tick instead of being clamped forward to now.
+    for (int step = 0; step <= 80; step += 4) {
+        search.down(step, brain, [step] {
+            Sight s;
+            s.worldX = static_cast<float>(step) * 2.f;
+            float dx = 200.f - s.worldX;
+            s.add(dx, 0.f, 1);
+            return s;
+        }, true, true, false);
+    }
+    assert(search.targetKind() == 1);
+    assert(search.targetStep() >= 0);
+    assert(search.targetStep() < 80);
+}
+
 static void testBrainPersistence() {
     Brain a;
     Sight s;
@@ -430,8 +452,59 @@ static void testModeTaggedSaveRoundTrip() {
     assert(b.best[1].mode == Wave);
 }
 
+
+static void testCoarseTimingSweepStartsWithLaterClick() {
+    Brain brain;
+    Search search;
+    search.bestStep = 500;
+    search.setRandomSeed(41);
+    search.begin(false);
+    search.end(500, false, brain, -1.f, -1.f, 0);
+    search.begin(false);
+    // The first coarse candidate is +24 physics ticks (0.1 seconds) from
+    // the default frontier target (bestStep - 24), i.e. a later click.
+    assert(search.lastCandidateStart() == 476);
+}
+
+static void testSameHeightJumpIsTestedForRemoval() {
+    Brain brain;
+    Search search;
+    search.best = {{8, 3, Cube}};
+    search.bestStep = 40;
+    search.setRandomSeed(3);
+    search.begin(false);
+    for (int step = 0; step <= 40; ++step) {
+        search.down(step, brain, [step] {
+            Sight s;
+            s.positionKnown = true;
+            s.worldY = 15.f;
+            // Four-tick sensing samples: grounded, airborne, then landed
+            // back at the same height.
+            s.v[CELLS] = (step < 8 || step >= 20) ? 1 : 0;
+            s.worldX = static_cast<float>(step) * 1.3f;
+            return s;
+        }, false, false, false, Cube);
+    }
+    search.end(40, false, brain, -1.f, -1.f, 0);
+    search.begin(false);
+    assert(search.lastCandidateMode() == 3);
+    assert(search.lastCandidateStart() == 8);
+    assert(search.best.empty());
+    // Force the neural net to press. The candidate must still replay the
+    // deliberately empty schedule, proving the removed jump stays removed.
+    brain.w.back() = 100.f;
+    bool replayedNoJump = search.down(0, brain, [] {
+        Sight s;
+        s.positionKnown = true;
+        s.v[CELLS] = 1;
+        return s;
+    }, false, false, false, Cube);
+    assert(!replayedNoJump);
+}
+
 int main() {
     testNearestTarget();
+    testHazardDecisionTargetDoesNotCreepToCollision();
     testBrainPersistence();
     testObjectTimingEstimate();
     testSearchPersistenceAndRandomState();
@@ -449,5 +522,7 @@ int main() {
     testShipCandidateUsesHoldReleaseHoldCycles();
     testModePortalBreaksLegacyHold();
     testModeTaggedSaveRoundTrip();
+    testCoarseTimingSweepStartsWithLaterClick();
+    testSameHeightJumpIsTestedForRemoval();
     return 0;
 }

@@ -315,6 +315,8 @@ namespace ai {
         view.v[gdai::CELLS + 5] = p->m_isBall || p->m_isSpider || p->m_isRobot;
         float x = p->getPositionX(), y = p->getPositionY();
         view.worldX = x;
+        view.worldY = y;
+        view.positionKnown = true;
         float up = p->m_isUpsideDown ? -1.f : 1.f;
         view.setMotion(mode, p->m_yVelocity * up);
         auto it = std::lower_bound(things.begin(), things.end(), x - 10.f,

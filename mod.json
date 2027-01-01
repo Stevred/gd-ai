@@ -3,11 +3,11 @@
   "gd": {
     "win": "2.2091"
   },
-  "version": "v6.7.0",
+  "version": "v6.8.0",
   "id": "stevred.gd-ai",
   "name": "GD AI",
   "developer": "Stevred",
-  "description": "A mode-aware Geometry Dash learner with visual ship/wave steering, mode-specific timing experiments, per-mode memory, and a compact HUD.",
+  "description": "A mode-aware Geometry Dash learner with coarse timing experiments, same-height jump pruning tests, predictive obstacle timing, and visual flight steering.",
   "tags": [
     "gameplay",
     "offline",
