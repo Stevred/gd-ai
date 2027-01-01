@@ -1,0 +1,18 @@
+{
+  "geode": "6.2.0",
+  "gd": { "win": "2.2091" },
+  "version": "v1.0.0",
+  "id": "stevred.gd-ai",
+  "name": "GD AI",
+  "developer": "Stevred",
+  "description": "Watch a trial-and-error AI learn to beat a level.",
+  "tags": ["gameplay", "offline", "cheat"],
+  "settings": {
+    "show-info": {
+      "type": "bool",
+      "name": "Show AI info",
+      "description": "Show the try number and best percentage while the AI plays.",
+      "default": true
+    }
+  }
+}
