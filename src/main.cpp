@@ -139,7 +139,8 @@ namespace ai {
     }
 
     void finished(float percent, float x, bool completed) {
-        if (over) return;
+        auto pl = PlayLayer::get();
+        if (over || !pl || pl->m_isPracticeMode) return;  // checkpoints would corrupt the path
         over = true;
         ++attempts;
         bool wasBeaten = search.beaten;
@@ -230,7 +231,7 @@ class $modify(GJBaseGameLayer) {
     void processCommands(float dt, bool isHalfTick, bool isLastTick) {
         auto pl = PlayLayer::get();
         if (ai::on() && pl && static_cast<GJBaseGameLayer*>(pl) == this && !isHalfTick
-            && !ai::over && !pl->m_player1->m_isDead) {
+            && !ai::over && !pl->m_isPracticeMode && !pl->m_player1->m_isDead) {
             bool down = ai::search.down(ai::step, ai::brain, [&] { return ai::sense(m_player1); });
             if (down != ai::held) { this->handleButton(down, 1, true); ai::held = down; }
             ++ai::step;

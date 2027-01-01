@@ -1,3 +1,12 @@
+# v5.0.0
+
+- Fixed: some tested jumps were ignored, repeating the same run
+- Fixed: better runs could not correct an old lesson
+- Fixed: watching could undo a beaten level
+- Fixed: practice mode could spoil a saved path
+- Fixed: failed timings were repeated after a restart
+- A damaged memory file is rebuilt
+
 # v4.0.0
 
 - New brain: a small neural network shared by all levels

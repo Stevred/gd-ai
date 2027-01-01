@@ -7,6 +7,7 @@
 #include <cmath>
 #include <cstdint>
 #include <istream>
+#include <map>
 #include <ostream>
 #include <random>
 #include <set>
@@ -31,7 +32,7 @@ struct Sight {
 struct Brain {
     std::vector<float> w = std::vector<float>((INPUTS + 2) * HIDDEN + 1);
     std::vector<Sight> lessons[2];  // 0: waited, 1: jumped
-    std::set<std::array<uint8_t, INPUTS>> known;
+    std::map<std::array<uint8_t, INPUTS>, bool> known;
     std::mt19937 rng{1};
 
     Brain() { for (auto& x : w) x = std::uniform_real_distribution<float>(-0.1f, 0.1f)(rng); }
@@ -60,11 +61,19 @@ struct Brain {
         }
         return p;
     }
-    void remember(Sight const& s, bool press) {
-        if (!known.insert(s.v).second) return;
+    // `proven` moments come from a better run and may overrule an older lesson
+    void remember(Sight const& s, bool press, bool proven = false) {
+        auto old = known.find(s.v);
+        if (old != known.end()) {
+            if (!proven || old->second == press) return;
+            std::erase_if(lessons[old->second], [&](Sight const& o) { return o.v == s.v; });
+        }
+        known[s.v] = press;
         auto& list = lessons[press];
-        if (list.size() < 3000) list.push_back(s);
-        else list[rng() % list.size()] = s;
+        if (list.size() < 3000) { list.push_back(s); return; }
+        auto& slot = list[rng() % list.size()];
+        known.erase(slot.v);
+        slot = s;
     }
     void study(int times) {  // equal practice at jumping and waiting
         for (int i = 0; i < times; ++i) {
@@ -93,7 +102,8 @@ struct Brain {
             }
     }
     void read(std::istream& in) {
-        for (auto& x : w) in >> x;
+        for (auto& x : w)
+            if (!(in >> x)) { *this = Brain(); teachSpikes(); return; }  // damaged file
         int press, i;
         while (in >> press) {
             Sight s;
@@ -193,6 +203,7 @@ public:
             for (int i = 0; i < static_cast<int>(best.size()); ++i)
                 if (i != skip && step >= best[i].start && step < best[i].start + best[i].length)
                     press = true;
+            if (forcing(step)) { press = true; doing = "testing a new jump"; }
             if (step % 4 == 0) seen.push_back({step, sense(), press});
         } else {
             if (step % 4 == 0) {
@@ -209,11 +220,7 @@ public:
                 seen.push_back({step, key, choice});
             }
             press = choice;
-            for (auto const& f : forced)
-                if (step >= f.start && step < f.start + f.length) {
-                    press = true;
-                    doing = "testing a new jump";
-                }
+            if (forcing(step)) { press = true; doing = "testing a new jump"; }
         }
         if (press && !held) run.push_back({step, 1});
         else if (press) run.back().length = step - run.back().start + 1;
@@ -223,13 +230,14 @@ public:
 
     // Call when the attempt is over. Returns true if the path got better.
     bool end(int step, bool completed, Brain& brain) {
+        if (watching) return false;  // watching never changes what was learned
+        bool better = completed ? (!beaten || run.size() < (original.empty() ? best : original).size())
+                                : (!beaten && step > bestStep + 2);
         // keep what was survived; the last half second before a crash teaches nothing
         for (auto const& s : seen)
             if ((completed || s.step < step - 120) && (s.key.ground() || s.key.flying()))
-                brain.remember(s.key, s.press);
+                brain.remember(s.key, s.press, better);
         brain.study(600);
-        bool better = completed ? (!beaten || run.size() < (original.empty() ? best : original).size()) : (!beaten && step > bestStep + 2);
-        if (watching && !completed) beaten = false;
         if (!original.empty()) { best = original; original.clear(); }
         if (better) { best = run; bestStep = step; stuck = 0; tried.clear(); }
         else ++stuck;
@@ -243,6 +251,7 @@ public:
         for (auto const& p : best) out << p.start << ' ' << p.length << '\n';
         out << tried.size() << '\n';
         for (auto id : tried) out << id << '\n';
+        out << stuck << '\n';
     }
     bool read(std::istream& in) {
         clear();
@@ -254,6 +263,7 @@ public:
         uint64_t id;
         if (in >> n)  // experiments that already failed (not in 2.2 files)
             while (n-- > 0 && in >> id) tried.insert(id);
+        if (!(in >> stuck)) stuck = 0;  // so failed timings are not repeated after a restart
         return true;
     }
     // progress saved by version 2.0: death next wentBack beaten count, then 4 numbers per jump
@@ -275,6 +285,11 @@ private:
     std::mt19937 rng{std::random_device{}()};
     std::vector<Press> forced;
     int cut = 0, skip = -1;
+    bool forcing(int step) const {
+        for (auto const& f : forced)
+            if (step >= f.start && step < f.start + f.length) return true;
+        return false;
+    }
     bool watching = false, held = false, choice = false;
     int pick(int a, int b) { return std::uniform_int_distribution<int>(a, std::max(a, b))(rng); }
 };

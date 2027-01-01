@@ -1,7 +1,7 @@
 {
   "geode": "6.2.0",
   "gd": { "win": "2.2091" },
-  "version": "v4.0.0",
+  "version": "v5.0.0",
   "id": "stevred.gd-ai",
   "name": "GD AI",
   "developer": "Stevred",
@@ -11,7 +11,7 @@
     "show-info": {
       "type": "bool",
       "name": "Show AI info",
-      "description": "Show the try number and best percentage while the AI plays.",
+      "description": "Show the attempt number and best percentage while the AI plays.",
       "default": true
     },
     "show-marker": {

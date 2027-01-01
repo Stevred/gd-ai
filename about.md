@@ -2,14 +2,15 @@
 
 Watch an AI learn a level by **trial and error**, entirely inside the game. No other programs are needed.
 
-The AI is a trial-and-error learner, not a chatbot. It keeps a best path for each level and one shared memory of which situations were safe to jump or wait in. Each attempt changes something.
+The AI is a trial-and-error learner, not a chatbot. It keeps a best path for each level and a small neural network shared by all levels, which sees only the layout and starts out taught to jump spikes. Each attempt changes something.
 
 ## How to use
 
 1. Turn on **Auto-Retry** in the game settings.
 2. Open a level in normal mode and pause.
 3. Press **AI: OFF** to switch to **LEARN**.
-4. Pick a speed (1x to 16x) and resume.
+4. Use normal mode: the AI does nothing in practice mode.
+5. Pick a speed (1x to 16x) and resume.
 
 ## Buttons in the pause menu
 
