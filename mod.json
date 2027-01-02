@@ -3,7 +3,7 @@
   "gd": {
     "win": "2.2091"
   },
-  "version": "v7.0.0",
+  "version": "v7.0.1",
   "id": "stevred.gd-ai",
   "name": "GD AI",
   "developer": "Stevred",
@@ -65,7 +65,7 @@
     "deep-learning": {
       "type": "bool",
       "name": "Deep learning (more CPU)",
-      "description": "Queue up to 36,000 training updates after difficult attempts instead of the normal 8,000–24,000. Uses more CPU over following game frames; CPU-only.",
+      "description": "Queue up to 36,000 training updates after difficult attempts instead of the normal 8,000\u201324,000. Uses more CPU over following game frames; CPU-only.",
       "default": false
     },
     "cross-level-sight-reading": {

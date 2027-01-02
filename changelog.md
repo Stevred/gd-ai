@@ -2,6 +2,25 @@
 
 ## Release history
 
+## v7.0.1 — False-positive jump learning fix
+
+### Fixed
+- Fixed: one lucky jump from a failed attempt could be reinforced by thousands of neural training updates and become a repeated habit. Failed-run observations are now saved as unconfirmed notes and are not used to train the network until they are backed by real progress.
+- Fixed: tiny progress changes could be accepted as a better route, causing the timing optimizer to make endless small adjustments around a jump that had not actually cleared the obstacle.
+- Fixed: older saved fine-tuning queues could continue adjusting a bad jump after upgrading. They are cleared when an older per-level save is loaded.
+
+### Changed
+- A route beyond the first saved frontier must improve by at least 0.15 percentage points and survive at least 36 additional physics ticks before it is accepted as better. The first run uses a smaller threshold so the AI can establish an initial route.
+- Only the tested input area and the newly cleared section are confirmed by a successful experiment. Unrelated parts of a replay are no longer automatically promoted to trusted memory.
+- Neural training now samples only trusted lessons. Weak observations are kept for future comparison but cannot teach the AI to repeat a lucky action.
+- Added a direct test that removes the nearby cube jump after three failed retries at the same obstacle. The original route is restored unless the no-jump test makes meaningful progress.
+- Existing `brain7.txt` observations are imported into a new `brain8.txt`, but old trust labels and neural weights are reset to remove potentially incorrect learned habits. `brain7.txt` is left untouched as a backup.
+- Per-level best paths and progress files remain intact.
+- Kept the public mod description unchanged.
+
+### Tests
+- Added regression coverage for failed-run observations not training the network, safe brain migration, tiny progress being rejected, and explicit removal of a repeated nearby jump.
+
 All version numbers below are prefixed with `v`. This file records the known released versions. Versions `v6.2.0` through `v6.5.0` are intentionally omitted because they were not released in the project's version history.
 
 ## v7.0.0 — Learning engine overhaul

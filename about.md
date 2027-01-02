@@ -1,12 +1,12 @@
-# GD AI v7.0.0
+# GD AI v7.0.1
 
-GD AI learns Geometry Dash through repeated attempts, mode-aware input experiments, shared cross-level memory, and saved route replay. Version 7.0.0 upgrades both reliability and learning speed with proven-memory recall, bounded fuzzy sight-reading, prediction-error-based replay, incremental training, adaptive decision cadence, and local refinement of successful timings.
+GD AI learns Geometry Dash through repeated attempts, mode-aware input experiments, shared cross-level memory, and saved route replay. Version 7.0.1 upgrades both reliability and learning speed with proven-memory recall, bounded fuzzy sight-reading, prediction-error-based replay, incremental training, adaptive decision cadence, and local refinement of successful timings.
 
 ## What the AI does
 
 The mod observes recognized gameplay objects in front of the player, combines that scene with the current movement mode and player state, chooses an input, and evaluates the resulting progress. It does not simply replay a downloaded solution. It constructs and improves its own saved input route through repeated experiments.
 
-## Major v7.0.0 systems
+## Major v7.0.1 systems
 
 - **Cross-level fuzzy sight-reading:** searches the same movement mode and nearby object/distance context, then compares a bounded set of ranked stored lessons. Same-kind objects can match across a one-cell perception shift, while movement mode and grounded/flying state remain strict.
 - **Proof-aware memory:** lessons from progress-improving/completing attempts are marked proven. Failed-run observations remain weaker and cannot independently create high-confidence fuzzy actions.
@@ -28,7 +28,7 @@ The mod observes recognized gameplay objects in front of the player, combines th
 
 ## Memory and files
 
-- Shared neural model and lesson memory: `brain7.txt`.
+- Shared neural model and lesson memory: `brain8.txt`.
 - New optional brain metadata: `GDAIBRAIN8` stores proof/RNG data; `GDAIBRAIN9` stores queued training and evidence strengths; `GDAIBRAIN10` stores per-lesson priorities; `GDAIBRAIN11` stores Adam optimizer moments, update count, and bias-correction powers.
 - Per-level saves store the accepted route and search state, including optional mode, release-window, and timing-refinement extensions.
 - Per-level trace files record replay verification samples when Replay verification is enabled.
@@ -65,6 +65,15 @@ g++ -std=c++23 -O2 -Wall -Wextra -Wpedantic tests/search_tests.cpp -o gdai-searc
 This repository is a source project; an installable `.geode` must be built with the matching Geode SDK and verified in Geometry Dash. See [the full AI engine documentation](docs/AI_ENGINE.md), [save-format reference](docs/SAVE_FORMATS.md), [README](README.md), and [changelog](changelog.md).
 
 
-## v7.0.0 engineering details
+## v7.0.1 engineering details
 
 The search now uses a per-level, per-movement-mode adaptive mutation portfolio, so it can prioritize experiment families that have actually improved progress on that level. Sight-reading uses an allocation-free weighted matcher plus a bounded cache for repeated quantized observations. These improvements have offline equivalence/performance benchmarks; real level completion-rate improvements still need in-game measurement.
+
+
+## Learning-trust correction
+
+- Failed attempts are stored as unconfirmed notes. They do not train the neural network until a later genuinely improved route confirms the decision.
+- Tiny progress changes no longer count as a successful route: an established route must improve by at least 0.15 percentage points and survive at least 36 additional physics ticks.
+- After repeated failures at a cube obstacle, the AI tests the route with the nearby jump removed.
+- Old timing-refinement queues are cleared on load so an older version cannot keep making tiny edits to a bad jump.
+- The new shared brain is `brain8.txt`; `brain7.txt` is kept untouched as a backup.

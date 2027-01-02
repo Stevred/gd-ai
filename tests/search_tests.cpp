@@ -317,6 +317,69 @@ static void testFailedRunMemoryIsNotTreatedAsProven() {
     assert(brain.think(weak) > 0.98f);
 }
 
+static void testFailedRunObservationsDoNotTrainNetwork() {
+    Brain brain;
+    Sight luckyJump;
+    luckyJump.v[CELLS] = 1;
+    luckyJump.setMotion(Cube, 0.f);
+    luckyJump.add(42.f, 0.f, 1);
+
+    // One failed attempt that happened to survive after a press is only a note.
+    brain.remember(luckyJump, true, false);
+    assert(brain.trustedIndices[1].empty());
+    brain.queueStudy(128);
+    brain.studySlice(128);
+    assert(brain.optimizerUpdates() == 0);
+
+    // Once a genuinely improved route confirms the same decision, it becomes
+    // eligible for training.
+    brain.remember(luckyJump, true, true);
+    assert(!brain.trustedIndices[1].empty());
+    brain.queueStudy(32);
+    brain.studySlice(32);
+    assert(brain.optimizerUpdates() > 0);
+}
+
+static void testSafeRelearnDropsOldUnverifiedBrain() {
+    Brain brain;
+    Sight oldBadJump;
+    oldBadJump.v[CELLS] = 1;
+    oldBadJump.setMotion(Cube, 0.f);
+    oldBadJump.add(52.f, 7.f, 9); // unlike the built-in spike teaching examples
+    brain.remember(oldBadJump, true, true);
+    brain.think(oldBadJump, 1);
+    assert(brain.confirmed.contains(oldBadJump.v));
+    assert(brain.optimizerUpdates() == 1);
+
+    size_t before = brain.size();
+    brain.resetForSafeRelearn();
+    assert(brain.size() >= before);
+    assert(!brain.confirmed.contains(oldBadJump.v));
+    assert(brain.optimizerUpdates() == 0);
+    assert(brain.trustedIndices[1].size() + brain.trustedIndices[0].size() > 0);
+    assert(brain.pendingStudy() >= 12000);
+}
+
+static void testFailedSavedPathIsNotAutomaticallyProven() {
+    Brain brain;
+    Search search;
+    search.best = {{100, 8, Cube}};
+    search.bestStep = 500;
+    search.begin(false);
+    Sight state;
+    state.v[CELLS] = 1;
+    state.setMotion(Cube, 0.f);
+    state.add(70.f, 0.f, 1);
+    for (int step = 0; step <= 500; ++step) {
+        search.down(step, brain, [state] { return state; }, false, false, false, Cube);
+    }
+    assert(!search.end(500, false, brain, 10.0f, 10.0f, 0));
+    assert(brain.confirmedSize() == 0);
+    brain.queueStudy(128);
+    brain.studySlice(128);
+    assert(brain.optimizerUpdates() == 0);
+}
+
 static void testObjectTimingEstimate() {
     Brain brain;
     Search search;
@@ -483,6 +546,27 @@ static void testEveryFailureChangesTheEffectiveTiming() {
     assert(candidateStarts.size() > 1);
 }
 
+static void testRepeatedStuckCubeAttemptsTryRemovingNearbyJump() {
+    Brain brain;
+    Search search;
+    search.best = {{450, 40, Cube}};
+    search.bestStep = 500;
+    search.setRandomSeed(91);
+
+    // First baseline and two ordinary retries fail at the same obstacle.
+    for (int attempt = 0; attempt < 3; ++attempt) {
+        search.begin(false);
+        search.end(500, false, brain, -1.f, -1.f, 0);
+    }
+
+    // The next retry must explicitly test the route without the nearby jump,
+    // rather than only nudging the old jump by a few ticks.
+    search.begin(false);
+    assert(search.lastCandidateMode() == 3);
+    assert(search.technique == std::string("testing the route without the repeated jump"));
+    assert(search.best.empty());
+}
+
 static void testMotionStallRecovery() {
     Brain brain;
     Search enabled;
@@ -530,8 +614,13 @@ static void testTinyPixelCreepDoesNotResetStuckCounter() {
     assert(search.stuck == 1);
 
     search.begin(false);
-    bool meaningfulPercentGain = search.end(102, false, brain, 84.16f, 84.10f, 0);
-    assert(meaningfulPercentGain);
+    bool tinyPercentGain = search.end(160, false, brain, 84.16f, 84.10f, 0);
+    assert(!tinyPercentGain);
+    assert(search.stuck == 2);
+
+    search.begin(false);
+    bool realProgress = search.end(160, false, brain, 84.26f, 84.10f, 0);
+    assert(realProgress);
     assert(search.stuck == 0);
 }
 
@@ -839,16 +928,16 @@ static void testSuccessfulTimingIsRefinedCoarseToFine() {
     int firstCandidate = search.lastCandidateStart();
     assert(firstCandidate >= 0);
     assert(search.lastCandidateMode() != 5);
-    for (int step = 0; step <= 520; ++step)
+    for (int step = 0; step <= 536; ++step)
         search.down(step, brain, [] { return Sight{}; }, false, false, false, Cube);
-    assert(search.end(520, false, brain, 10.2f, 10.0f, 0));
+    assert(search.end(536, false, brain, 10.2f, 10.0f, 0));
 
     // Verify the accepted route once. A repeated baseline death leaves the
     // optimizer free to refine the timing that produced the improvement.
     search.begin(false);
-    for (int step = 0; step <= 520; ++step)
+    for (int step = 0; step <= 536; ++step)
         search.down(step, brain, [] { return Sight{}; }, false, false, false, Cube);
-    assert(!search.end(520, false, brain, 10.2f, 10.2f, 0));
+    assert(!search.end(536, false, brain, 10.2f, 10.2f, 0));
     search.begin(false);
     assert(search.isRefiningTiming());
     assert(search.lastCandidateMode() == 7);
@@ -1284,12 +1373,16 @@ int main() {
     testOptimizerStatePersistsAcrossSaveLoad();
     testFastExactAndFuzzySightReading();
     testFailedRunMemoryIsNotTreatedAsProven();
+    testFailedRunObservationsDoNotTrainNetwork();
+    testSafeRelearnDropsOldUnverifiedBrain();
+    testFailedSavedPathIsNotAutomaticallyProven();
     testObjectTimingEstimate();
     testSearchPersistenceAndRandomState();
     testAdaptiveHoldHasReleaseWindows();
     testLegacySaveCompatibility();
     testSmallProgressIsKept();
     testEveryFailureChangesTheEffectiveTiming();
+    testRepeatedStuckCubeAttemptsTryRemovingNearbyJump();
     testMotionStallRecovery();
     testSixSixReleasePersistence();
     testTinyPixelCreepDoesNotResetStuckCounter();

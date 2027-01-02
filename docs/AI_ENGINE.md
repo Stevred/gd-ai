@@ -68,7 +68,7 @@ Fuzzy recall can be disabled with **Cross-level sight-reading**. Exact proven re
 
 ### Memory persistence
 
-- The shared neural memory is stored in `brain7.txt`.
+- The shared neural memory is stored in `brain8.txt`.
 - Per-level route/search data is stored separately in the Geode save directory.
 - New optional brain extensions store proof markers, the RNG state, pending training updates, evidence strengths, quantized replay priorities, and optimizer state (`GDAIBRAIN11`).
 - New optional level extensions store mode tags, release windows, candidate/search state, and timing-refinement progress.
@@ -212,3 +212,10 @@ A bounded 512-entry FIFO cache stores fuzzy-recall results for identical quantiz
 2. **Mutation portfolio:** 32 fixed seeds × 1,200 trials. Each of five synthetic operator families has a stationary success probability of 5%, 7%, 9%, 11%, or 48%. The UCB selector is compared with fixed round-robin selection using the same pre-generated outcomes.
 
 The recorded run achieved 3.62× speed for the similarity kernel and 2.52× the successful mutations in the synthetic portfolio. These numbers verify the narrow workloads above. They are **not** evidence that Geometry Dash levels are completed 2.52× faster, or that overall gameplay is 50% better. Real in-game comparisons must use the same levels, settings, starting memory, and attempt limits for both versions.
+
+
+## Trusting new decisions
+
+A single failed attempt is not proof that its button presses were correct. Those observations are retained as weak notes, but the neural network trains only from proven lessons. A lesson becomes proven when a completed run confirms it, when a tested change produces meaningful progress near that changed input, or when the AI clears its previous frontier and safely reaches a new section.
+
+Small percentage changes are not enough to accept a route. After a saved frontier exists, the run must improve by at least 0.15 percentage points and continue for at least 36 additional physics ticks. This reduces the chance that a lucky jump a few pixels farther becomes a trusted rule.

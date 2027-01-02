@@ -1,8 +1,8 @@
 # GD AI save formats
 
-This document describes the append-only text save extensions currently read and written by GD AI v7.0.0. It is intended for contributors debugging migration or persistence problems. Players should normally leave these files untouched and back them up before upgrading.
+This document describes the append-only text save extensions currently read and written by GD AI v7.0.1. It is intended for contributors debugging migration or persistence problems. Players should normally leave these files untouched and back them up before upgrading.
 
-## Shared brain: `brain7.txt`
+## Shared brain: `brain8.txt`
 
 The shared brain file is stored in the Geode save directory and is reused across levels. Its base section contains the neural weights followed by action-labelled lesson records. Each lesson stores the active feature indices and ends with `-1`.
 
@@ -44,3 +44,8 @@ When Replay verification is enabled, the mod stores a per-level `.trace` file wi
 ## Compatibility policy
 
 New metadata must use a unique marker and explicit version. Do not reorder or reinterpret existing base fields. Older readers should be able to ignore new trailing sections, and new readers should continue accepting older files that end before the latest marker. Any change to a saved field should include migration and round-trip regression tests.
+
+
+## `brain7.txt` to `brain8.txt` migration
+
+The learning-trust correction reads `brain7.txt` once when `brain8.txt` does not exist. It keeps the old observation records, downgrades their old trust markers, resets the old neural weights and optimizer, then re-teaches the built-in spike examples. The new file is written as `brain8.txt`; `brain7.txt` is never overwritten. Per-level route files are unchanged.

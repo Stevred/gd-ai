@@ -16,7 +16,7 @@ Use this checklist when publishing a GD AI version on GitHub.
 
 ## Git tag
 
-Use a tag prefixed with `v`, for example `v7.0.0`. Create the tag on the exact commit being released and push the tag to GitHub. Avoid reusing a tag after it has been published; make a new patch version for release fixes.
+Use a tag prefixed with `v`, for example `v7.0.1`. Create the tag on the exact commit being released and push the tag to GitHub. Avoid reusing a tag after it has been published; make a new patch version for release fixes.
 
 ## GitHub release assets
 

@@ -264,6 +264,11 @@ struct Brain {
     std::set<StateKey> confirmed;
     std::unordered_map<uint32_t, std::vector<size_t>> bucketIndex[2];
     std::vector<size_t> recent[2];
+    // Only decisions backed by a genuinely useful route (or the built-in
+    // spike teaching examples) may train the neural network. Failed-run
+    // observations stay available for later confirmation, but cannot teach
+    // the AI to repeat a lucky random input.
+    std::vector<size_t> trustedIndices[2];
     std::mt19937 rng{1};
     int pendingStudyUpdates = 0;
     uint64_t optimizerStep = 0;
@@ -686,6 +691,13 @@ struct Brain {
         indices.resize(MAX_RECALLS_PER_BUCKET);
     }
 
+    void rebuildTrustedIndices(int action) {
+        trustedIndices[action].clear();
+        trustedIndices[action].reserve(lessonStrength[action].size());
+        for (size_t i = 0; i < lessonStrength[action].size(); ++i)
+            if (lessonStrength[action][i] >= 4) trustedIndices[action].push_back(i);
+    }
+
     void rebuildBucket(int action) {
         bucketIndex[action].clear();
         for (size_t i = 0; i < lessons[action].size(); ++i)
@@ -694,6 +706,7 @@ struct Brain {
         keys.reserve(bucketIndex[action].size());
         for (auto const& entry : bucketIndex[action]) keys.push_back(entry.first);
         for (uint32_t key : keys) pruneBucket(action, key);
+        rebuildTrustedIndices(action);
     }
 
     void remember(Sight const& s, bool press, bool proven = false) {
@@ -710,6 +723,7 @@ struct Brain {
                         size_t index = static_cast<size_t>(std::distance(list.begin(), found));
                         if (index < lessonStrength[press ? 1 : 0].size())
                             lessonStrength[press ? 1 : 0][index] = 4;
+                        rebuildTrustedIndices(press ? 1 : 0);
                     }
                     fuzzyRecallCache.clear();
                     fuzzyRecallCacheOrder.clear();
@@ -805,7 +819,12 @@ struct Brain {
             lessonPriority[action].push_back(128);
         }
         known[s.v] = press;
-        if (proven) confirmed.insert(s.v);
+        if (proven) {
+            confirmed.insert(s.v);
+            if (std::find(trustedIndices[action].begin(), trustedIndices[action].end(), slot)
+                == trustedIndices[action].end())
+                trustedIndices[action].push_back(slot);
+        }
         uint32_t bucket = memoryBucket(s);
         // A full-bank replacement rebuilt the complete bucket index already.
         // Appending again here used to duplicate the replacement slot, giving
@@ -830,55 +849,54 @@ struct Brain {
         int count = std::min(std::max(0, budget), pendingStudyUpdates);
         for (int i = 0; i < count; ++i) {
             int action = i & 1;
-            if (lessons[action].empty() && !lessons[1 - action].empty()) action = 1 - action;
+            if (trustedIndices[action].empty() && !trustedIndices[1 - action].empty())
+                action = 1 - action;
             auto& list = lessons[action];
-            if (list.empty()) continue;
+            auto const& trusted = trustedIndices[action];
+            if (list.empty() || trusted.empty()) continue;
 
-            size_t index = rng() % list.size();
+            // Pick only lessons that have earned trust. A state seen during one
+            // failed attempt is not proof that its action was correct. In older
+            // builds those weak examples filled the recent-sample queue and
+            // could train the network thousands of times, making one lucky jump
+            // look like a reliable rule.
+            size_t index = trusted[rng() % trusted.size()];
             int choice = static_cast<int>(rng() % 100);
-            if (choice < 55 && !recent[action].empty()) {
-                index = recent[action][rng() % recent[action].size()];
-            } else if (choice < 80) {
-                // Prefer a proven example for a quarter of updates. Bounded
-                // rejection keeps the cost predictable at full memory.
-                for (int tries = 0; tries < 12; ++tries) {
-                    size_t candidate = rng() % list.size();
-                    if (candidate < lessonStrength[action].size()
+            if (choice < 30 && !recent[action].empty()) {
+                // Prefer recent *trusted* examples, but don't fall back to a
+                // weak failed-run example when the recent queue is untrusted.
+                bool foundRecent = false;
+                for (int tries = 0; tries < 16; ++tries) {
+                    size_t candidate = recent[action][rng() % recent[action].size()];
+                    if (candidate < list.size() && candidate < lessonStrength[action].size()
                         && lessonStrength[action][candidate] >= 4) {
                         index = candidate;
+                        foundRecent = true;
                         break;
                     }
                 }
-            } else {
-                // Small-candidate prioritized replay: sample a fixed handful,
-                // then choose probabilistically by stored prediction error.
-                // This is much cheaper than scanning all 5,000 memories each
-                // update and still focuses learning on difficult examples.
-                float totalPriority = 0.f;
-                std::array<size_t, 8> candidates{};
-                std::array<float, 8> weights{};
-                for (size_t j = 0; j < candidates.size(); ++j) {
-                    candidates[j] = rng() % list.size();
-                    uint8_t priority = candidates[j] < lessonPriority[action].size()
-                        ? lessonPriority[action][candidates[j]] : 128;
-                    uint8_t evidence = candidates[j] < lessonStrength[action].size()
-                        ? lessonStrength[action][candidates[j]] : 1;
-                    weights[j] = std::pow(static_cast<float>(priority) / 255.f, 0.6f)
-                        * (0.65f + 0.35f * static_cast<float>(evidence) / 4.f);
-                    totalPriority += weights[j];
-                }
-                if (totalPriority > 0.f) {
-                    float pickValue = std::uniform_real_distribution<float>(0.f, totalPriority)(rng);
-                    for (size_t j = 0; j < candidates.size(); ++j) {
-                        pickValue -= weights[j];
-                        if (pickValue <= 0.f) { index = candidates[j]; break; }
+                (void)foundRecent;
+            } else if (choice >= 55) {
+                // Hard-example sampling among proven lessons only. Weak
+                // observations are retained, but cannot dominate training.
+                size_t bestCandidate = index;
+                uint8_t bestPriority = 0;
+                for (int tries = 0; tries < 8; ++tries) {
+                    size_t candidate = trusted[rng() % trusted.size()];
+                    uint8_t priority = candidate < lessonPriority[action].size()
+                        ? lessonPriority[action][candidate] : 128;
+                    if (priority >= bestPriority) {
+                        bestPriority = priority;
+                        bestCandidate = candidate;
                     }
                 }
+                index = bestCandidate;
             }
+
             if (index < list.size()) {
-                float strength = index < lessonStrength[action].size()
-                    ? static_cast<float>(lessonStrength[action][index]) / 4.f : 0.25f;
-                float prediction = think(list[index], action, strength);
+                // Trusted examples receive full training weight. Untrusted
+                // failed-run observations never reach this point.
+                float prediction = think(list[index], action, 1.f);
                 float error = std::abs(static_cast<float>(action) - prediction);
                 float oldPriority = index < lessonPriority[action].size()
                     ? static_cast<float>(lessonPriority[action][index]) / 255.f : 0.5f;
@@ -905,7 +923,7 @@ struct Brain {
                 s.v[CELLS] = 1;
                 for (int i = 0; i < count; ++i)
                     s.add(dx + 28.f * i, 0.f, 1);
-                remember(s, dx >= 28 - 4 * count && dx <= 112 - 10 * count);
+                remember(s, dx >= 28 - 4 * count && dx <= 112 - 10 * count, true);
             }
         }
         queueStudy(12000);
@@ -1010,6 +1028,44 @@ struct Brain {
                 }
             }
         }
+        // A proof marker is authoritative even if an older strength metadata
+        // extension was incomplete or truncated.
+        for (auto const& key : confirmed) {
+            auto found = known.find(key);
+            if (found == known.end()) continue;
+            int action = found->second ? 1 : 0;
+            auto lesson = std::find_if(lessons[action].begin(), lessons[action].end(),
+                [&](Sight const& item) { return item.v == key; });
+            if (lesson != lessons[action].end()) {
+                size_t index = static_cast<size_t>(std::distance(lessons[action].begin(), lesson));
+                if (index < lessonStrength[action].size()) lessonStrength[action][index] = 4;
+            }
+        }
+        rebuildTrustedIndices(0);
+        rebuildTrustedIndices(1);
+    }
+
+    // Older v7 saves may contain neural weights trained heavily on single-run
+    // guesses. Keep the saved observations, but remove their old trust labels
+    // and rebuild the network from safe starter lessons and future proven runs.
+    void resetForSafeRelearn() {
+        confirmed.clear();
+        for (int action = 0; action < 2; ++action) {
+            std::fill(lessonStrength[action].begin(), lessonStrength[action].end(), 1);
+            std::fill(lessonPriority[action].begin(), lessonPriority[action].end(), 128);
+            recent[action].clear();
+            rebuildBucket(action);
+        }
+        for (auto& value : w)
+            value = std::uniform_real_distribution<float>(-0.1f, 0.1f)(rng);
+        adamM.clear();
+        adamV.clear();
+        optimizerStep = 0;
+        beta1Power = beta2Power = 1.f;
+        pendingStudyUpdates = 0;
+        fuzzyRecallCache.clear();
+        fuzzyRecallCacheOrder.clear();
+        teachSpikes();
     }
 
     void readLegacy(std::istream& in) {
@@ -1260,6 +1316,12 @@ public:
     void setTimingRefinementEnabled(bool enabled) {
         timingRefinementEnabled = enabled;
         if (!enabled) refinementActive = false;
+    }
+    void clearOldTimingRefinement() {
+        refinementActive = false;
+        refinementPending = false;
+        refinementPendingCursor = -1;
+        refinementCursor = 0;
     }
     int getAnchor() const { return anchorStep; }
     int targetStep() const { return frontierTargetStep; }
@@ -1649,9 +1711,18 @@ public:
         // remain near one obstacle while the timer keeps advancing. When the
         // caller supplies percent, require a meaningful percentage gain before
         // resetting the stuck counter. Legacy/unit-test callers keep step logic.
+        int previousBestStep = bestStep;
+        // Tiny percentage creep is not enough to call a jump successful. A
+        // candidate must gain a visible amount of level progress AND survive
+        // at least another 0.15 seconds beyond the old frontier. The very first
+        // route keeps a smaller threshold so the AI can establish its starting
+        // path even on short levels.
+        float requiredPercentGain = previousBestStep <= 0 ? 0.05f : 0.15f;
+        int requiredStepGain = previousBestStep <= 0 ? 24 : 36;
         bool meaningfulProgress = progressPercent >= 0.f && previousBestPercent >= 0.f
-            ? progressPercent >= previousBestPercent + 0.05f
-            : step > bestStep;
+            ? (progressPercent >= previousBestPercent + requiredPercentGain
+                && step >= previousBestStep + requiredStepGain)
+            : step > previousBestStep;
         bool better = completed
             ? (!beaten || run.size() < (original.empty() ? best : original).size())
             : (!beaten && meaningfulProgress);
@@ -1664,13 +1735,23 @@ public:
         }
         candidateOperator = -1;
 
-        // Every safely observed state is useful, including airborne cube states.
+        // Failed-run observations are kept as tentative notes, not trusted
+        // instructions. A random jump that happens not to kill the player once
+        // must not become a permanent rule. Only a completed run, the tested
+        // action window that produced a real improvement, and the newly passed
+        // section beyond an already-known frontier can earn trust.
+        int candidateWindowStart = candidateStart - 12;
+        int candidateWindowEnd = candidateStart + std::max(candidateLength, 1) + 60;
         for (auto const& s : seen) {
-            // Only the final 24 physics ticks before a death are treated as
-            // ambiguous. The previous 120-tick exclusion threw away half a
-            // second of useful safe-state learning on every failed attempt.
-            if (completed || s.step < step - 24)
-                brain.remember(s.key, s.press, better);
+            if (!completed && s.step >= step - 24) continue;
+            bool provenState = completed;
+            if (!provenState && better && previousBestStep > 0) {
+                bool testedActionWindow = candidateActive
+                    && s.step >= candidateWindowStart && s.step <= candidateWindowEnd;
+                bool newlyPassedSection = s.step > previousBestStep && s.step < step - 24;
+                provenState = testedActionWindow || newlyPassedSection;
+            }
+            brain.remember(s.key, s.press, provenState);
         }
         // Spend more learning time on a section that has resisted repeated
         // attempts, with a firm cap to keep death/attempt transitions responsive.
@@ -2358,7 +2439,8 @@ private:
         static constexpr int offsets[] = {
             24, -24, 48, -48, 72, -72, 96, -96, 120, -120,
             0, 12, -12, 36, -36, 8, -8, 16, -16, 32, -32,
-            64, -64, 80, -80, 128, -128, 160, -160, 220, -220, 280, -280
+            64, -64, 80, -80, 128, -128, 160, -160, 220, -220, 280, -280,
+            360, -360, 420, -420, 480, -480
         };
         static constexpr int durations[] = {
             1, 2, 3, 4, 5, 6, 8, 10, 12, 16, 20, 24, 32, 40,
@@ -2435,6 +2517,37 @@ private:
                 }
             }
         }
+        // After several failed retries at the same cube obstacle, test the
+        // nearby saved jump with that jump removed entirely. This is important
+        // when an earlier random press survived once and was mistakenly kept:
+        // tiny timing nudges around the same bad jump are not enough.
+        if (controlMode == Cube && stuck >= 3 && action >= 0
+            && action < static_cast<int>(baselineBest.size())) {
+            std::vector<Press> withoutNearbyJump = baselineBest;
+            Press removed = withoutNearbyJump[static_cast<size_t>(action)];
+            withoutNearbyJump.erase(withoutNearbyJump.begin() + action);
+            uint64_t removalId = candidateFingerprint(withoutNearbyJump, {}, {});
+            if (removalId != candidateFingerprint(baselineBest, {}, {})
+                && tried.insert(removalId).second) {
+                best = std::move(withoutNearbyJump);
+                original = baselineBest;
+                candidateStart = removed.start;
+                candidateLength = removed.length;
+                candidateMode = 3;
+                candidateControlMode = Cube;
+                candidateOperator = 4;
+                candidateOperatorMode = Cube;
+                cut = std::max(anchorStep, removed.start - 2);
+                ++experiments;
+                candidateActive = true;
+                technique = "testing the route without the repeated jump";
+                doing = "checking whether that jump is actually needed";
+                snapshotCandidate();
+                refreshReplayCache();
+                return;
+            }
+        }
+
         std::vector<Press> candidate = baselineBest;
         std::vector<Press> onWindows;
         std::vector<Press> offWindows;

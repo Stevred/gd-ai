@@ -163,22 +163,39 @@ namespace ai {
         return mode >= 0 && mode < static_cast<int>(std::size(names)) ? names[mode] : "UNKNOWN";
     }
 
-    // New mode/velocity features use brain7.txt. The old brain6.txt remains
-    // untouched and is imported once, preserving its original object-grid and
-    // six player-feature weights before the new mode channels are learned.
+    // The safe-learning build writes brain8.txt. Older brain7.txt and brain6.txt
+    // files are imported once, but old confidence and neural weights are reset
+    // so a lucky jump from a failed attempt cannot remain a permanent habit.
     void loadBrain() {
         if (brainLoaded) return;
         brainLoaded = true;
         auto dir = Mod::get()->getSaveDir();
+        if (auto memory = geode::utils::file::readString(dir / "brain8.txt")) {
+            std::istringstream in(std::move(memory).unwrap());
+            brain.read(in);
+            return;
+        }
         if (auto memory = geode::utils::file::readString(dir / "brain7.txt")) {
             std::istringstream in(std::move(memory).unwrap());
             brain.read(in);
+            // v7.0.0 could over-train on a lucky jump observed during one
+            // failed attempt. Keep the saved examples, but clear old trust and
+            // neural weights once so the new learner rebuilds from proven runs.
+            brain.resetForSafeRelearn();
+            std::ostringstream migrated;
+            brain.write(migrated);
+            put("brain8.txt", migrated.str());
+            log::info("Imported brain7.txt safely; old unverified decisions were downgraded");
             return;
         }
         if (auto legacy = geode::utils::file::readString(dir / "brain6.txt")) {
             std::istringstream in(std::move(legacy).unwrap());
             brain.readLegacy(in);
-            log::info("Imported 6.6 learning memory into brain7.txt format");
+            brain.resetForSafeRelearn();
+            std::ostringstream migrated;
+            brain.write(migrated);
+            put("brain8.txt", migrated.str());
+            log::info("Imported older learning memory safely into brain8.txt format");
             return;
         }
         brain.teachSpikes();
@@ -192,7 +209,7 @@ namespace ai {
         search.write(out);
         put(level, out.str());
         brain.write(memory);
-        put("brain7.txt", memory.str());
+        put("brain8.txt", memory.str());
     }
 
     // GameObjectType describes the object's behavior, unlike its numeric object ID.
@@ -389,6 +406,7 @@ namespace ai {
             return;
         }
         bool loaded = old ? search.readOld(in) : search.read(in);
+        if (loaded) search.clearOldTimingRefinement();
         if (!loaded) {
             bestPercent = 0.f;
             attempts = 0;

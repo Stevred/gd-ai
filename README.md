@@ -1,6 +1,6 @@
-# GD AI v7.0.0
+# GD AI v7.0.1
 
-GD AI learns Geometry Dash levels through repeated attempts, mode-aware input experiments, and replayed button schedules. Version 7.0.0 combines replay reliability with a faster shared memory system: it can recognize similar situations across different levels, prioritize new useful experiences, and reduce random exploration when it has strong evidence.
+GD AI learns Geometry Dash levels through repeated attempts, mode-aware input experiments, and replayed button schedules. Version 7.0.1 combines replay reliability with a faster shared memory system: it can recognize similar situations across different levels, prioritize new useful experiences, and reduce random exploration when it has strong evidence.
 
 ## Project overview
 
@@ -9,7 +9,7 @@ GD AI is a Geode mod that learns input schedules for Geometry Dash. It is not a 
 | | Project information |
 |---|---|
 | Mod ID | `stevred.gd-ai` |
-| Version | `v7.0.0` |
+| Version | `v7.0.1` |
 | Target game | Geometry Dash `2.2091` (Windows) |
 | Geode SDK | `6.2.1` |
 | Language | C++23 |
@@ -114,7 +114,7 @@ The learner is CPU-based. The current source does **not** implement CUDA, OpenCL
 ## Upgrade and save notes
 
 - Back up the existing GD AI save folder before replacing a previous release.
-- Keep existing `brain6.txt` and `brain7.txt` files. The shared learner continues using `brain7.txt`; optional `GDAIBRAIN8` through `GDAIBRAIN11` extensions store proof, RNG, training, evidence, priority, and optimizer metadata without changing the base weight/lesson records. Older brains load with a fresh optimizer state.
+- Keep existing `brain6.txt` and `brain7.txt` files as backups. The updated learner creates `brain8.txt`. On first launch it imports the old observations, clears old trust labels that may have come from lucky failed attempts, and rebuilds the network safely. Per-level progress files are kept.
 - Per-level save extensions preserve mode tags, release windows, candidate/search state, timing-refinement progress, baseline replay-drift streak (`GDAI69`), and per-mode mutation-portfolio statistics (`GDAI70`). Older formats are read through the existing migration paths.
 - Optimizer moments, update count, and bias-correction powers are now persisted in `GDAIBRAIN11`; the neural weights use round-trip-safe float precision.
 - Fuzzy recall cache entries are runtime-only and are rebuilt automatically; they are not required for save compatibility.
@@ -133,3 +133,8 @@ Replay verification detects divergence; it does not make Geometry Dash's simulat
 - [Contributing and bug reports](CONTRIBUTING.md)
 - [Project overview](about.md)
 - [License](LICENSE)
+
+
+## Learning trust update
+
+The latest v7.0.1 source creates `brain8.txt`. It leaves `brain7.txt` untouched, imports the saved examples, removes old trust from decisions that may have come from one lucky failed attempt, and rebuilds the neural model safely. Your per-level best paths are not deleted.
