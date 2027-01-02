@@ -51,6 +51,7 @@ namespace ai {
     }
 
     int modeOf(PlayerObject* p);
+    void release(GJBaseGameLayer* game);
 
     bool on() { return mode != Mode::Off; }
 
@@ -121,7 +122,7 @@ namespace ai {
         acceptedTraceHash = hash;
     }
 
-    std::string compareReplayTrace() const {
+    std::string compareReplayTrace() {
         auto comparison = gdai::compareTraces(acceptedTrace, attemptTrace);
         if (comparison.earlyEnd)
             return fmt::format("EARLY END @{} ({} pts, expected through {}, actual through {})",
@@ -140,7 +141,7 @@ namespace ai {
             || attemptTrace.size() >= MAX_TRACE_SAMPLES) return;
         auto player = pl->m_player1;
         attemptTrace.push_back({sampleStep, player->getPositionX(), player->getPositionY(),
-            player->m_yVelocity, modeOf(player), player->m_isOnGround, held});
+            static_cast<float>(player->m_yVelocity), modeOf(player), player->m_isOnGround, held});
     }
 
     int modeOf(PlayerObject* p) {

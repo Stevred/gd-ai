@@ -190,3 +190,8 @@ All version numbers below are prefixed with `v`. This file records the known rel
 - Learns levels by trial and error and replays the winning run.
 - Saves progress per level.
 - Added AI on/off, speed, forget controls, attempt count, best percentage, and test mode.
+
+## v7.0.0 — Build compatibility fix
+- Fixed a free-function qualifier that stopped the Windows Geode build.
+- Added a forward declaration for the input-release helper used by checkpoint recovery.
+- Explicitly converts the player's vertical velocity to the trace sample's float type.
