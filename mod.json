@@ -3,11 +3,11 @@
   "gd": {
     "win": "2.2091"
   },
-  "version": "v6.8.0",
+  "version": "v7.0.0",
   "id": "stevred.gd-ai",
   "name": "GD AI",
   "developer": "Stevred",
-  "description": "A mode-aware Geometry Dash learner with coarse timing experiments, same-height jump pruning tests, predictive obstacle timing, and visual flight steering.",
+  "description": "A mode-aware Geometry Dash learner with cross-level fuzzy sight-reading, proof-aware memory, prioritized training, confidence-aware exploration, replay verification, and faster route processing.",
   "tags": [
     "gameplay",
     "offline",
@@ -29,8 +29,8 @@
     "checkpoint-assist": {
       "type": "bool",
       "name": "Use Practice Mode checkpoints",
-      "description": "ON: enable Practice Mode and place a checkpoint about 4 percentage points before the best progress. OFF: disable Practice Mode during learning and restart from the beginning after every death.",
-      "default": true
+      "description": "ON enables Practice Mode checkpoint learning for classic levels. OFF uses full-start attempts for more repeatable replay diagnostics; this is the recommended stability setting.",
+      "default": false
     },
     "object-aware-targets": {
       "type": "bool",
@@ -53,7 +53,37 @@
     "compact-hud": {
       "type": "bool",
       "name": "Compact AI HUD",
-      "description": "ON: show a small three-line panel with only important information. OFF: show full learning diagnostics.",
+      "description": "ON: show a compact progress, memory, and recall summary. OFF: show full learning diagnostics.",
+      "default": true
+    },
+    "replay-verification": {
+      "type": "bool",
+      "name": "Replay verification",
+      "description": "Record a lightweight position/velocity trace for accepted paths and compare identical replays. Reports the first tick where the run drifts.",
+      "default": true
+    },
+    "deep-learning": {
+      "type": "bool",
+      "name": "Deep learning (more CPU)",
+      "description": "Queue up to 36,000 training updates after difficult attempts instead of the normal 8,000–24,000. Uses more CPU over following game frames; CPU-only.",
+      "default": false
+    },
+    "cross-level-sight-reading": {
+      "type": "bool",
+      "name": "Cross-level sight-reading",
+      "description": "Reuse proven decisions from similar layouts in other levels. Turn off to rely on exact memory and the neural learner only.",
+      "default": true
+    },
+    "refine-successful-timings": {
+      "type": "bool",
+      "name": "Refine successful jump timings",
+      "description": "After an experiment improves progress, test smaller timing shifts and hold lengths around that successful input before starting a broad search.",
+      "default": true
+    },
+    "fast-training": {
+      "type": "bool",
+      "name": "Fast incremental training",
+      "description": "Process 96 rather than 24 queued memory updates per scheduler frame. OFF lowers per-frame CPU work but takes longer to finish training.",
       "default": true
     }
   }

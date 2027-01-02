@@ -1,4 +1,4 @@
-// GD AI 6.7.0: mode-aware flight control, per-mode learning, and a compact HUD. Search logic is in Search.hpp.
+// GD AI 7.0.0: deterministic saved-route replay, replay diagnostics, and mode-aware learning.
 #include <Geode/Geode.hpp>
 #include <Geode/modify/CCScheduler.hpp>
 #include <Geode/modify/GJBaseGameLayer.hpp>
@@ -8,6 +8,8 @@
 #include <Geode/utils/file.hpp>
 #include <algorithm>
 #include <cctype>
+#include <cmath>
+#include <cstdint>
 #include <map>
 #include <sstream>
 #include <string>
@@ -36,6 +38,19 @@ namespace ai {
     gdai::Search search;
     std::map<int, float> places;  // where in the level a run that ended on a given step was
     std::string level;            // file that `search` belongs to
+
+    using ReplaySample = gdai::TraceSample;
+    std::vector<ReplaySample> attemptTrace, acceptedTrace;
+    uint64_t acceptedTraceHash = 0, attemptPathHash = 0;
+    bool baselineReplayAttempt = false;
+    std::string replayStatus = "not checked yet";
+    static constexpr size_t MAX_TRACE_SAMPLES = 40000;
+
+    bool traceEnabled() {
+        return Mod::get()->getSettingValue<bool>("replay-verification");
+    }
+
+    int modeOf(PlayerObject* p);
 
     bool on() { return mode != Mode::Off; }
 
@@ -68,6 +83,64 @@ namespace ai {
     void put(std::string const& name, std::string const& text) {
         if (!geode::utils::file::writeString(Mod::get()->getSaveDir() / name, text))
             log::warn("Could not save {}", name);
+    }
+
+    void saveAcceptedTrace() {
+        if (!traceEnabled() || acceptedTrace.empty() || !acceptedTraceHash) return;
+        std::ostringstream out;
+        out << "GDAITRACE1 " << acceptedTraceHash << ' ' << acceptedTrace.size() << '\n';
+        for (auto const& sample : acceptedTrace) {
+            out << sample.step << ' ' << sample.x << ' ' << sample.y << ' '
+                << sample.vy << ' ' << sample.mode << ' ' << sample.grounded << ' '
+                << sample.inputDown << '\n';
+        }
+        put(level + ".trace", out.str());
+    }
+
+    void loadAcceptedTrace() {
+        acceptedTrace.clear();
+        acceptedTraceHash = 0;
+        if (!traceEnabled() || level.empty()) return;
+        auto result = geode::utils::file::readString(Mod::get()->getSaveDir() / (level + ".trace"));
+        if (!result) return;
+        std::istringstream in(std::move(result).unwrap());
+        std::string magic;
+        uint64_t hash = 0;
+        size_t count = 0;
+        if (!(in >> magic >> hash >> count) || magic != "GDAITRACE1"
+            || count == 0 || count > MAX_TRACE_SAMPLES) return;
+        std::vector<ReplaySample> loaded(count);
+        for (auto& sample : loaded) {
+            if (!(in >> sample.step >> sample.x >> sample.y >> sample.vy
+                    >> sample.mode >> sample.grounded >> sample.inputDown)
+                || sample.step < 0 || sample.mode < 0 || sample.mode >= gdai::MODE_COUNT
+                || !std::isfinite(sample.x) || !std::isfinite(sample.y)
+                || !std::isfinite(sample.vy)) return;
+        }
+        acceptedTrace = std::move(loaded);
+        acceptedTraceHash = hash;
+    }
+
+    std::string compareReplayTrace() const {
+        auto comparison = gdai::compareTraces(acceptedTrace, attemptTrace);
+        if (comparison.earlyEnd)
+            return fmt::format("EARLY END @{} ({} pts, expected through {}, actual through {})",
+                comparison.firstDrift, comparison.compared,
+                acceptedTrace.empty() ? 0 : acceptedTrace.back().step,
+                attemptTrace.empty() ? 0 : attemptTrace.back().step);
+        if (comparison.drift)
+            return fmt::format("DRIFT @{} ({} pts, max {:.1f})",
+                comparison.firstDrift, comparison.compared, comparison.maxPositionDelta);
+        if (!comparison.comparable) return "too few matching samples";
+        return fmt::format("SYNC OK ({} pts)", comparison.compared);
+    }
+
+    void recordReplaySample(PlayLayer* pl, int sampleStep) {
+        if (sampleStep % 4 != 0 || !traceEnabled() || !pl || !pl->m_player1
+            || attemptTrace.size() >= MAX_TRACE_SAMPLES) return;
+        auto player = pl->m_player1;
+        attemptTrace.push_back({sampleStep, player->getPositionX(), player->getPositionY(),
+            player->m_yVelocity, modeOf(player), player->m_isOnGround, held});
     }
 
     int modeOf(PlayerObject* p) {
@@ -260,6 +333,9 @@ namespace ai {
         checkpointX = restoredX;
         step = checkpointStep;
         over = false;
+        // A checkpoint restore can bypass resetLevel on some game paths. Force
+        // a real button-up event before clearing the AI's cached input state.
+        if (auto pl = PlayLayer::get()) release(pl);
         held = false;
         lastPlayerX = checkpointX;
         checkpointRestoreObserved = false;
@@ -267,6 +343,9 @@ namespace ai {
         checkpointSamples.push_back({checkpointX, checkpointStep});
         search.setAnchor(checkpointStep);
         search.begin(false);
+        attemptTrace.clear();
+        attemptPathHash = search.bestFingerprint();
+        baselineReplayAttempt = search.isBaselineReplay();
         lesson = fmt::format("resumed near {:.1f}% checkpoint", checkpointTargetPercent);
         return true;
     }
@@ -275,6 +354,11 @@ namespace ai {
         level = nameOf(pl);
         search.clear();
         places.clear();
+        attemptTrace.clear();
+        acceptedTrace.clear();
+        acceptedTraceHash = attemptPathHash = 0;
+        baselineReplayAttempt = false;
+        replayStatus = "not checked yet";
         bestPercent = 0.f;
         attempts = 0;
         auto dir = Mod::get()->getSaveDir();
@@ -296,9 +380,27 @@ namespace ai {
         }
         if (!result) return;
         std::istringstream in(std::move(result).unwrap());
-        if (!(in >> bestPercent >> attempts)) return;
-        if (old) search.readOld(in);
-        else search.read(in);
+        if (!(in >> bestPercent >> attempts)) {
+            bestPercent = 0.f;
+            attempts = 0;
+            lesson = "saved progress was invalid; started safely";
+            search.clear();
+            return;
+        }
+        bool loaded = old ? search.readOld(in) : search.read(in);
+        if (!loaded) {
+            bestPercent = 0.f;
+            attempts = 0;
+            search.clear();
+            lesson = "saved path was damaged; reset this level path";
+            log::warn("GD AI: invalid path save for {}, reset path only", level);
+        }
+        loadAcceptedTrace();
+        if (acceptedTraceHash != 0 && acceptedTraceHash != search.bestFingerprint()) {
+            acceptedTrace.clear();
+            acceptedTraceHash = 0;
+            replayStatus = "saved path changed; trace reset";
+        } else if (!acceptedTrace.empty()) replayStatus = "saved replay trace ready";
     }
 
     // The AI sees object behavior classes and the player's local movement state.
@@ -360,7 +462,19 @@ namespace ai {
             if (pl) pl->removeAllCheckpoints();
             search.setAnchor(0);
         }
-        if (on()) search.begin(mode == Mode::Watch);
+        if (on()) {
+            brain.setFuzzyRecallEnabled(
+                Mod::get()->getSettingValue<bool>("cross-level-sight-reading"));
+            search.setTimingRefinementEnabled(
+                Mod::get()->getSettingValue<bool>("refine-successful-timings"));
+            search.begin(mode == Mode::Watch);
+        }
+        attemptTrace.clear();
+        attemptPathHash = search.bestFingerprint();
+        baselineReplayAttempt = search.isBaselineReplay();
+        if (baselineReplayAttempt && acceptedTraceHash == attemptPathHash && !acceptedTrace.empty())
+            replayStatus = "checking accepted replay";
+        else replayStatus = baselineReplayAttempt ? "no reference trace yet" : "new experiment";
     }
 
     void release(GJBaseGameLayer* game) {
@@ -379,9 +493,46 @@ namespace ai {
         ++attempts;
         bool wasBeaten = search.beaten;
         places[step] = x;
-        bool better = search.end(step, completed, brain, percent, bestPercent);
+        bool comparableBaseline = traceEnabled() && baselineReplayAttempt
+            && acceptedTraceHash != 0 && attemptPathHash == acceptedTraceHash
+            && !acceptedTrace.empty();
+        bool trustworthyAttempt = true;
+        if (comparableBaseline) {
+            replayStatus = compareReplayTrace();
+            // A baseline replay is supposed to execute an already accepted
+            // schedule. If its trace diverges (including an unexpectedly early
+            // death), quarantine the whole attempt: it must not replace the
+            // path, increment the search frontier, or train contradictory
+            // memories from a run whose inputs/state did not reproduce.
+            trustworthyAttempt = !(replayStatus.starts_with("DRIFT")
+                || replayStatus.starts_with("EARLY END"));
+        }
+        int trainingBudget = -1;
+        if (Mod::get()->getSettingValue<bool>("deep-learning"))
+            trainingBudget = std::clamp(12000 + std::min(search.stuck, 50) * 480, 12000, 36000);
+        bool better = search.end(step, completed, brain, percent, bestPercent,
+            trainingBudget, trustworthyAttempt);
         if (better) places[search.bestStep] = x;
-        lesson = better ? "that path was better, keeping it"
+        if (traceEnabled()) {
+            if (better) {
+                acceptedTrace = attemptTrace;
+                acceptedTraceHash = search.bestFingerprint();
+                replayStatus = fmt::format("saved {} reference samples", acceptedTrace.size());
+                saveAcceptedTrace();
+            } else if (comparableBaseline) {
+                if (!trustworthyAttempt)
+                    log::warn("GD AI replay quarantined on {}: {}", level, replayStatus);
+                else log::info("GD AI replay check on {}: {}", level, replayStatus);
+            } else if (baselineReplayAttempt && acceptedTrace.empty()) {
+                replayStatus = "no saved reference trace";
+            }
+        }
+        float y = pl->m_player1 ? pl->m_player1->getPositionY() : 0.f;
+        log::info("GD AI attempt {} | step {} | {:.2f}% | pos ({:.1f}, {:.1f}) | mode {} | path {:016x} | memory {} total / {} proven | recall exact {} fuzzy {} | {}",
+            attempts, step, percent, x, y, currentMode, attemptPathHash,
+            brain.size(), brain.confirmedSize(), brain.exactRecallHits, brain.fuzzyRecallHits, replayStatus);
+        lesson = !trustworthyAttempt ? "replay drifted; attempt quarantined"
+            : better ? "that path was better, keeping it"
             : fmt::format("ended at {:.1f}%, trying something else", percent);
         // Keep the accepted frontier stable until progress improves by at least
         // 0.05 percentage points; tiny per-attempt pixel changes accumulate
@@ -445,20 +596,24 @@ namespace ai {
         if (compact) {
             const char* state = held ? "HOLD" : "RELEASE";
             label->setString(fmt::format(
-                "AI {}  BEST {:.1f}%  TRY {}  {}x\n{}  {}  {}\nEXP {}  STALL {}",
+                "AI {}  BEST {:.1f}%  TRY {}  {}x\n{}  {}  {}\nEXP {}  REF {}  MEM {} / {}\nREAD E{} F{} {:.0f}%  DRIFT {}  TRAIN {}  {}",
                 mode == Mode::Learn ? "LEARN" : "WATCH", bestPercent, attempts + 1, speed,
                 modeName(modeOf(pl->m_player1)), state, targetInfo(),
-                search.experimentCount(), search.motionStallEvents()).c_str());
+                search.experimentCount(), search.refinementRemaining(), brain.size(), brain.confirmedSize(),
+                brain.exactRecallHits, brain.fuzzyRecallHits, brain.recallConfidence() * 100.f,
+                search.baselineDriftStreak(), brain.pendingStudy(), replayStatus).c_str());
         } else {
             label->setString(fmt::format(
-                "Best {:.1f}%   Attempt {}   speed {}x\nMode: {}   I see: {}\nTarget: {}\nI'm {}\nTechnique: {}\nMemory: wait {:.0f}%, press {:.0f}%\nExperiments: {}   duplicate skips: {}\nCandidate tick {} / {}   release gaps: {}\nMode changes: {}   stall recoveries: {}\nPractice checkpoint: {}\nLast: {}\n{} situations remembered",
+                "Best {:.1f}%   Attempt {}   speed {}x\nMode: {}   I see: {}\nTarget: {}\nI'm {}\nTechnique: {}\nMemory: wait {:.0f}%, press {:.0f}%\nRemembered: {} total / {} proven\nSight reads: {} exact / {} fuzzy / {} misses\nLast recall confidence: {:.0f}%\nExperiments: {}   duplicate skips: {}\nCandidate tick {} / {}   release gaps: {}\nTiming refinement: {} steps left\nMode changes: {}   stall recoveries: {}\nBaseline drift streak: {}\nTraining queue: {} updates\nReplay: {}\nPractice checkpoint: {}\nLast: {}",
                 bestPercent, attempts + 1, speed, modeName(modeOf(pl->m_player1)), sight, targetInfo(),
                 search.doing, search.technique, search.wait * 100, search.jump * 100,
+                brain.size(), brain.confirmedSize(), brain.exactRecallHits, brain.fuzzyRecallHits,
+                brain.recallMisses, brain.recallConfidence() * 100.f,
                 search.experimentCount(), search.duplicateCount(), search.lastCandidateStart(),
-                search.lastCandidateLength(), search.releaseGapCount(), search.modeSwitchEvents(),
-                search.motionStallEvents(),
-                checkpointPlaced ? fmt::format("{:.1f}%", checkpointTargetPercent) : "off / not set",
-                lesson, brain.size()).c_str());
+                search.lastCandidateLength(), search.releaseGapCount(), search.refinementRemaining(),
+                search.modeSwitchEvents(), search.motionStallEvents(), search.baselineDriftStreak(),
+                brain.pendingStudy(), replayStatus, checkpointPlaced ? fmt::format("{:.1f}%", checkpointTargetPercent) : "off / not set",
+                lesson).c_str());
         }
         // keep the bar under the text, however many lines it has
         float y = -node->getChildByID("text")->getScaledContentSize().height - 10.f;
@@ -472,6 +627,10 @@ class $modify(CCScheduler) {
     void update(float dt) {
         if (ai::on() && PlayLayer::get()) dt *= ai::speed;
         CCScheduler::update(dt);
+        if (ai::brainLoaded && ai::brain.pendingStudy() > 0) {
+            int slice = Mod::get()->getSettingValue<bool>("fast-training") ? 96 : 24;
+            ai::brain.studySlice(slice);
+        }
     }
 };
 
@@ -507,6 +666,10 @@ class $modify(GJBaseGameLayer) {
                 }
                 ai::maybePlaceCheckpoint(pl);
                 ai::currentMode = ai::modeOf(m_player1);
+                ai::brain.setFuzzyRecallEnabled(
+                    Mod::get()->getSettingValue<bool>("cross-level-sight-reading"));
+                ai::search.setTimingRefinementEnabled(
+                    Mod::get()->getSettingValue<bool>("refine-successful-timings"));
                 bool down = ai::search.down(
                     ai::step, ai::brain, [&] { return ai::sense(m_player1); },
                     Mod::get()->getSettingValue<bool>("object-aware-targets"),
@@ -514,6 +677,7 @@ class $modify(GJBaseGameLayer) {
                     Mod::get()->getSettingValue<bool>("anti-stall-recovery"),
                     ai::currentMode);
                 if (down != ai::held) { this->handleButton(down, 1, true); ai::held = down; }
+                ai::recordReplaySample(pl, ai::step);
                 ++ai::step;
             }
             ai::lastPlayerX = x;
@@ -594,7 +758,7 @@ class $modify(PlayLayer) {
     }
 
     void onQuit() {
-        if (ai::on()) ai::save();
+        if (ai::on() || ai::brainLoaded) ai::save();
         ai::release(this);
         ai::mode = ai::Mode::Off;
         ai::restorePracticeMode(this);

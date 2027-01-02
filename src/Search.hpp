@@ -1,4 +1,4 @@
-// GD AI 6.7.0 learning engine: each input is tied to a player mode, and continuous flight modes use visual lane cues.
+// GD AI 7.0.0 learning engine: each input is tied to a player mode, and continuous flight modes use visual lane cues.
 // A level is learned as a sequence of button intervals. When progress stalls,
 // the search concentrates on the last known hazard instead of blindly changing
 // a random point in the whole run.
@@ -7,14 +7,18 @@
 #include <algorithm>
 #include <array>
 #include <cmath>
+#include <cstddef>
+#include <deque>
 #include <cstdint>
 #include <istream>
 #include <iterator>
+#include <iomanip>
 #include <limits>
 #include <map>
 #include <ostream>
 #include <random>
 #include <set>
+#include <unordered_map>
 #include <vector>
 
 namespace gdai {
@@ -32,10 +36,35 @@ constexpr int VELOCITY_FEATURE_BASE = MODE_FEATURE_BASE + MODE_COUNT;
 constexpr int INPUTS = VELOCITY_FEATURE_BASE + VELOCITY_BINS;
 constexpr int HIDDEN = 32;
 
+
 enum ControlMode : int {
     Cube = 0, Ship = 1, Ball = 2, Ufo = 3,
     Wave = 4, Robot = 5, Spider = 6, Swing = 7
 };
+
+// Decision cadence tightens as the nearest predicted interaction approaches.
+// This reduces needless per-tick inference in safe stretches while avoiding
+// coarse four-tick decisions immediately before a timing-critical obstacle.
+inline int decisionCadence(int mode, int ticksToTarget) {
+    mode = std::clamp(mode, 0, MODE_COUNT - 1);
+    if (mode == Ship || mode == Wave) {
+        if (ticksToTarget >= 0 && ticksToTarget <= 24) return 1;
+        return 2;
+    }
+    if (mode == Swing) {
+        if (ticksToTarget >= 0 && ticksToTarget <= 24) return 1;
+        return 2;
+    }
+    if (mode == Ball || mode == Ufo || mode == Spider) {
+        if (ticksToTarget >= 0 && ticksToTarget <= 16) return 1;
+        if (ticksToTarget >= 0 && ticksToTarget <= 48) return 2;
+        return 4;
+    }
+    if (ticksToTarget >= 0 && ticksToTarget <= 24) return 1;
+    if (ticksToTarget >= 0 && ticksToTarget <= 72) return 2;
+    return 4;
+}
+
 
 struct Sight {
     std::array<uint8_t, INPUTS> v{};
@@ -64,33 +93,74 @@ struct Sight {
         return Cube;
     }
 
-    // Visual steering hint for modes with continuous vertical control (ship and
-    // wave). It looks for a clear lane in the next few object columns and uses
-    // velocity to avoid continuing to climb/fall when the lane is open.
+    // Short-horizon lane planner for modes with continuous vertical control.
+    // It scores every row across six future object columns, then uses dynamic
+    // programming to choose a reachable path rather than greedily selecting
+    // the locally emptiest row. The first step of that path becomes the input
+    // hint; velocity is used only when the visible corridor is clear.
     int flightHint() const {
-        std::array<float, GRID_H> risk{};
+        std::array<std::array<float, GRID_H>, 6> risk{};
         bool found = false;
         for (int col = 0; col < 6; ++col) {
-            float weight = 1.f / (1.f + 0.35f * col);
             for (int row = 0; row < GRID_H; ++row) {
                 int base = (row * GRID_W + col) * OBJECT_KINDS;
-                if (v[base] || v[base + 1]) {
+                float cellRisk = 0.f;
+                if (v[base + 1]) cellRisk += 5.f;       // lethal hazard
+                if (v[base]) cellRisk += 2.7f;         // solid geometry
+                if (v[base + 2] || v[base + 3]) cellRisk += 0.45f;
+                if (v[base + 4] || v[base + 5]) cellRisk += 0.65f;
+                if (v[base + 6]) cellRisk += 0.5f;
+                if (cellRisk > 0.f) {
                     found = true;
-                    risk[row] += weight * (v[base + 1] ? 3.f : 1.5f);
-                    if (row > 0) risk[row - 1] += weight * 0.6f;
-                    if (row + 1 < GRID_H) risk[row + 1] += weight * 0.6f;
+                    risk[col][row] += cellRisk / (1.f + 0.24f * col);
+                    // Give the player some clearance around sharp collision
+                    // geometry instead of threading directly along its edge.
+                    if (row > 0) risk[col][row - 1] += cellRisk * 0.22f;
+                    if (row + 1 < GRID_H) risk[col][row + 1] += cellRisk * 0.22f;
                 }
             }
         }
         if (found) {
-            int safest = 3;
-            float score = std::numeric_limits<float>::max();
-            for (int row = 1; row < GRID_H - 1; ++row) {
-                float candidate = risk[row] + std::abs(row - 3) * 0.06f;
-                if (candidate < score) { score = candidate; safest = row; }
+            constexpr float infinity = std::numeric_limits<float>::max() / 4.f;
+            std::array<std::array<float, GRID_H>, 6> cost{};
+            std::array<std::array<int, GRID_H>, 6> parent{};
+            float movementPenalty = modeId() == Wave ? 0.16f
+                : modeId() == Ship ? 0.38f : 0.44f;
+            for (int col = 0; col < 6; ++col) {
+                for (int row = 0; row < GRID_H; ++row) {
+                    float bestPrevious = infinity;
+                    int bestRow = row;
+                    if (col == 0) {
+                        bestPrevious = std::abs(row - 3) * movementPenalty;
+                    } else {
+                        for (int previous = 0; previous < GRID_H; ++previous) {
+                            float candidate = cost[col - 1][previous]
+                                + std::abs(row - previous) * movementPenalty;
+                            if (candidate < bestPrevious) {
+                                bestPrevious = candidate;
+                                bestRow = previous;
+                            }
+                        }
+                    }
+                    // Penalize hugging the top/bottom edge; it leaves fewer
+                    // recovery options if the next sight sample changes.
+                    float edgePenalty = (row == 0 || row == GRID_H - 1) ? 0.8f : 0.f;
+                    cost[col][row] = risk[col][row] + bestPrevious + edgePenalty;
+                    parent[col][row] = bestRow;
+                }
             }
-            if (safest >= 4) return 1;  // clear lane is above
-            if (safest <= 2) return -1; // clear lane is below
+            int row = 3;
+            for (int candidate = 0; candidate < GRID_H; ++candidate)
+                if (cost[5][candidate] < cost[5][row]) row = candidate;
+            std::array<int, 6> path{};
+            for (int col = 5; col >= 0; --col) {
+                path[col] = row;
+                if (col > 0) row = parent[col][row];
+            }
+            int destination = path[0] == 3 ? path[1] : path[0];
+            if (destination >= 4) return 1;
+            if (destination <= 2) return -1;
+            return 0;
         }
         if (verticalVelocity < -0.8f) return 1;
         if (verticalVelocity > 0.8f) return -1;
@@ -111,6 +181,8 @@ struct Sight {
     struct Target {
         float dx = -1.f;
         int kind = -1;
+        int column = -1;
+        int row = -1;
     };
 
     // Find the closest gameplay object in the visible grid. The first seven
@@ -121,6 +193,7 @@ struct Sight {
     Target nearestTarget(bool includeInteractive = true) const {
         int nearestCol = GRID_W;
         int nearestKind = -1;
+        int nearestRow = -1;
         int nearestPriority = 100;
         int maxKind = includeInteractive ? 7 : 2;
         for (int col = 0; col < GRID_W; ++col) {
@@ -132,6 +205,7 @@ struct Sight {
                     if (col < nearestCol || (col == nearestCol && priority < nearestPriority)) {
                         nearestCol = col;
                         nearestKind = kind;
+                        nearestRow = row;
                         nearestPriority = priority;
                     }
                 }
@@ -139,7 +213,8 @@ struct Sight {
             if (nearestCol == col) break;
         }
         if (nearestKind < 0) return {};
-        return {std::max(0.f, nearestCol * 20.f - 2.f), nearestKind};
+        return {std::max(0.f, nearestCol * 20.f - 2.f), nearestKind,
+            nearestCol, nearestRow};
     }
 
     // Compatibility helper used by older tests/tools: only lethal or solid
@@ -152,22 +227,334 @@ struct Sight {
 // One shared network learns what layouts tend to require. The 6.0 input
 // shape is stored in brain6.txt so an older brain4.txt is never overwritten.
 struct Brain {
+    struct Recall {
+        bool found = false;
+        float pressProbability = 0.5f;
+        float confidence = 0.f;
+    };
+    using StateKey = std::array<uint8_t, INPUTS>;
+    struct StateKeyHash {
+        size_t operator()(StateKey const& key) const noexcept {
+            // FNV-1a over the compact binary sight. This avoids repeated
+            // lexicographic comparisons of a large feature array on every
+            // exact-memory lookup while preserving full-key equality checks.
+            uint64_t hash = 14695981039346656037ULL;
+            for (uint8_t value : key) {
+                hash ^= value;
+                hash *= 1099511628211ULL;
+            }
+            return static_cast<size_t>(hash ^ (hash >> 32));
+        }
+    };
+
     std::vector<float> w = std::vector<float>((INPUTS + 2) * HIDDEN + 1);
     std::vector<Sight> lessons[2]; // 0: wait, 1: press
-    std::map<std::array<uint8_t, INPUTS>, bool> known;
+    using ActiveFeatures = std::vector<uint16_t>;
+    // Sparse feature lists avoid rescanning the full 858-channel sight for
+    // every fuzzy candidate. They are rebuilt from lessons when needed.
+    std::vector<ActiveFeatures> lessonActive[2];
+    // Evidence is kept beside each lesson: 1 = observed on a failed run,
+    // 4 = supported by a run that improved the accepted route or completed it.
+    // Proven examples are protected from low-quality random memory eviction.
+    std::vector<uint8_t> lessonStrength[2];
+    // Quantized replay priority (1..255). Hard-to-predict lessons are sampled
+    // more often, while evidence strength remains a separate trust signal.
+    std::vector<uint8_t> lessonPriority[2];
+    std::unordered_map<StateKey, bool, StateKeyHash> known;
+    std::set<StateKey> confirmed;
+    std::unordered_map<uint32_t, std::vector<size_t>> bucketIndex[2];
+    std::vector<size_t> recent[2];
     std::mt19937 rng{1};
+    int pendingStudyUpdates = 0;
+    uint64_t optimizerStep = 0;
+    std::vector<float> adamM, adamV;
+    float beta1Power = 1.f, beta2Power = 1.f;
+    bool fuzzyRecallEnabled = true;
+
+    // Runtime recall telemetry (not persisted; rebuilt from the saved lessons).
+    uint64_t exactRecallHits = 0;
+    uint64_t fuzzyRecallHits = 0;
+    uint64_t recallMisses = 0;
+    float lastRecallConfidence = 0.f;
+    int lastRecallKind = 0; // 0 none, 1 fuzzy match, 2 exact proven match
+    uint64_t fuzzyCacheHits = 0;
+    mutable std::unordered_map<StateKey, Recall, StateKeyHash> fuzzyRecallCache;
+    mutable std::deque<StateKey> fuzzyRecallCacheOrder;
+    static constexpr size_t MAX_FUZZY_CACHE = 512;
 
     Brain() {
+        known.reserve(12000);
         for (auto& x : w)
             x = std::uniform_real_distribution<float>(-0.1f, 0.1f)(rng);
     }
 
     size_t size() const { return lessons[0].size() + lessons[1].size(); }
+    size_t confirmedSize() const { return confirmed.size(); }
+    float recallConfidence() const { return lastRecallConfidence; }
+    int recallKind() const { return lastRecallKind; }
+    int pendingStudy() const { return pendingStudyUpdates; }
+    uint64_t optimizerUpdates() const { return optimizerStep; }
+    void setFuzzyRecallEnabled(bool enabled) { fuzzyRecallEnabled = enabled; }
 
-    float think(Sight const& s, int target = -1) {
-        // The sensory grid is sparse: a player normally sees only a handful of
-        // active cells. Collect them once instead of scanning the full grid for
-        // every neuron. This also keeps the larger v6 object vocabulary quick.
+    static uint32_t memoryBucket(Sight const& s, int distanceOffset = 0) {
+        // Coarse index: a mode/state/target neighbourhood. The following
+        // similarity score distinguishes layouts inside this bucket.
+        auto target = s.nearestTarget(true);
+        int targetGroup = 7;
+        if (target.kind == 0) targetGroup = 0;              // solid geometry
+        else if (target.kind == 1) targetGroup = 1;         // hazards
+        else if (target.kind == 2 || target.kind == 3) targetGroup = 2;
+        else if (target.kind == 4 || target.kind == 5) targetGroup = 3;
+        else if (target.kind == 6) targetGroup = 4;
+        int distance = target.kind < 0 ? 7
+            : std::clamp(static_cast<int>(target.dx / 40.f) + distanceOffset, 0, 7);
+        int rowGroup = target.row < 0 ? 3 : std::clamp(target.row / 2, 0, 3);
+        int velocity = 0;
+        for (int i = 0; i < VELOCITY_BINS; ++i)
+            if (s.v[VELOCITY_FEATURE_BASE + i]) { velocity = i; break; }
+        uint32_t key = static_cast<uint32_t>(s.modeId());
+        key |= static_cast<uint32_t>(s.ground()) << 3;
+        key |= static_cast<uint32_t>(s.v[CELLS + 1] != 0) << 4;
+        key |= static_cast<uint32_t>(s.flying()) << 5;
+        key |= static_cast<uint32_t>(velocity) << 6;
+        key |= static_cast<uint32_t>(targetGroup) << 8;
+        key |= static_cast<uint32_t>(distance) << 11;
+        key |= static_cast<uint32_t>(rowGroup) << 14;
+        return key;
+    }
+
+    static float featureWeight(int index) {
+        if (index < CELLS) {
+            int cell = index / OBJECT_KINDS;
+            int col = cell % GRID_W;
+            int kind = index % OBJECT_KINDS;
+            float weight = col < 3 ? 2.4f : (col < 6 ? 1.6f : 1.f);
+            if (kind == 0 || kind == 1) weight *= 1.25f;
+            return weight;
+        }
+        return index < LEGACY_INPUTS ? 2.2f : 2.5f;
+    }
+
+    static ActiveFeatures activeFeatures(Sight const& sight) {
+        ActiveFeatures active;
+        active.reserve(48);
+        for (int i = 0; i < INPUTS; ++i)
+            if (sight.v[i]) active.push_back(static_cast<uint16_t>(i));
+        return active;
+    }
+
+    static float similarityReference(Sight const& a, Sight const& b) {
+        return similaritySparseReference(a, b, activeFeatures(a), activeFeatures(b));
+    }
+
+    static float similaritySparseReference(Sight const& a, Sight const& b,
+                                  ActiveFeatures const& activeA,
+                                  ActiveFeatures const& activeB) {
+        // Never transfer a control decision across movement modes or across
+        // grounded/flying states. Those transitions change the meaning of the
+        // same button and are more important than a geometrically similar grid.
+        if (a.modeId() != b.modeId() || a.ground() != b.ground()
+            || a.flying() != b.flying()) return 0.f;
+
+        float weightA = 0.f, weightB = 0.f, intersection = 0.f;
+        for (uint16_t i : activeA) weightA += featureWeight(i);
+        for (uint16_t i : activeB) weightB += featureWeight(i);
+
+        // Object positions are quantized into grid cells. A one-cell shift in
+        // the player's view should not make a familiar pattern look completely
+        // new, but a shifted object must not be counted more than once. Sparse
+        // feature lists keep this matching proportional to visible objects,
+        // rather than the full feature-grid size.
+        std::vector<uint16_t> matched;
+        matched.reserve(std::min<size_t>(activeA.size(), 32));
+        for (uint16_t raw : activeA) {
+            int i = raw;
+            if (i >= CELLS) break; // feature list is sorted
+            int cell = i / OBJECT_KINDS;
+            int row = cell / GRID_W;
+            int col = cell % GRID_W;
+            int kind = i % OBJECT_KINDS;
+            int best = -1;
+            float bestScore = 0.f;
+            for (int dy = -1; dy <= 1; ++dy) {
+                int candidateRow = row + dy;
+                if (candidateRow < 0 || candidateRow >= GRID_H) continue;
+                for (int dx = -1; dx <= 1; ++dx) {
+                    int candidateCol = col + dx;
+                    if (candidateCol < 0 || candidateCol >= GRID_W) continue;
+                    int candidate = (candidateRow * GRID_W + candidateCol) * OBJECT_KINDS + kind;
+                    if (!std::binary_search(activeB.begin(), activeB.end(),
+                            static_cast<uint16_t>(candidate))
+                        || std::find(matched.begin(), matched.end(), candidate) != matched.end())
+                        continue;
+                    float distance = static_cast<float>(std::abs(dx) + std::abs(dy));
+                    float proximity = distance == 0.f ? 1.f
+                        : distance == 1.f ? 0.78f : 0.58f;
+                    float score = proximity * std::min(featureWeight(i), featureWeight(candidate));
+                    if (score > bestScore) { bestScore = score; best = candidate; }
+                }
+            }
+            if (best >= 0) {
+                matched.push_back(static_cast<uint16_t>(best));
+                intersection += bestScore;
+            }
+        }
+
+        // Player-state, mode, velocity and legacy features remain exact-match
+        // features. Their semantics should not be spatially shifted.
+        for (uint16_t raw : activeA) {
+            if (raw < CELLS) continue;
+            if (std::binary_search(activeB.begin(), activeB.end(), raw))
+                intersection += featureWeight(raw);
+        }
+
+        float unionWeight = weightA + weightB - intersection;
+        return unionWeight > 0.f ? std::clamp(intersection / unionWeight, 0.f, 1.f) : 1.f;
+    }
+
+
+    // Allocation-free equivalent of the reference matcher. The previous
+    // implementation performed binary searches and a linear duplicate scan
+    // for every neighbouring cell. A compact occupancy mask makes each of
+    // those checks a few integer operations, which matters because sight-reading
+    // may compare hundreds of memories in one game tick.
+    static float similarity(Sight const& a, Sight const& b) {
+        return similaritySparse(a, b, activeFeatures(a), activeFeatures(b));
+    }
+
+    static float similaritySparse(Sight const& a, Sight const& b,
+                                  ActiveFeatures const& activeA,
+                                  ActiveFeatures const& activeB) {
+        if (a.modeId() != b.modeId() || a.ground() != b.ground()
+            || a.flying() != b.flying()) return 0.f;
+
+        constexpr size_t WORDS = (CELLS + 63) / 64;
+        std::array<uint64_t, WORDS> occupiedB{};
+        std::array<uint64_t, WORDS> matchedB{};
+        for (uint16_t raw : activeB) {
+            if (raw >= CELLS) break;
+            occupiedB[raw >> 6] |= uint64_t{1} << (raw & 63);
+        }
+
+        float weightA = 0.f, weightB = 0.f, intersection = 0.f;
+        for (uint16_t raw : activeA) weightA += featureWeight(raw);
+        for (uint16_t raw : activeB) weightB += featureWeight(raw);
+
+        for (uint16_t raw : activeA) {
+            if (raw >= CELLS) break;
+            int i = raw;
+            int cell = i / OBJECT_KINDS;
+            int row = cell / GRID_W;
+            int col = cell % GRID_W;
+            int kind = i % OBJECT_KINDS;
+            int best = -1;
+            float bestScore = 0.f;
+            for (int dy = -1; dy <= 1; ++dy) {
+                int candidateRow = row + dy;
+                if (candidateRow < 0 || candidateRow >= GRID_H) continue;
+                for (int dx = -1; dx <= 1; ++dx) {
+                    int candidateCol = col + dx;
+                    if (candidateCol < 0 || candidateCol >= GRID_W) continue;
+                    int candidate = (candidateRow * GRID_W + candidateCol) * OBJECT_KINDS + kind;
+                    uint64_t bit = uint64_t{1} << (candidate & 63);
+                    size_t word = static_cast<size_t>(candidate) >> 6;
+                    if ((occupiedB[word] & bit) == 0 || (matchedB[word] & bit) != 0)
+                        continue;
+                    int distance = std::abs(dx) + std::abs(dy);
+                    float proximity = distance == 0 ? 1.f : distance == 1 ? 0.78f : 0.58f;
+                    float score = proximity * std::min(featureWeight(i), featureWeight(candidate));
+                    if (score > bestScore) { bestScore = score; best = candidate; }
+                }
+            }
+            if (best >= 0) {
+                matchedB[static_cast<size_t>(best) >> 6] |= uint64_t{1} << (best & 63);
+                intersection += bestScore;
+            }
+        }
+
+        for (uint16_t raw : activeA) {
+            if (raw < CELLS) continue;
+            if (std::binary_search(activeB.begin(), activeB.end(), raw))
+                intersection += featureWeight(raw);
+        }
+        float unionWeight = weightA + weightB - intersection;
+        return unionWeight > 0.f ? std::clamp(intersection / unionWeight, 0.f, 1.f) : 1.f;
+    }
+
+    Recall fuzzyRecall(Sight const& s) const {
+        ActiveFeatures queryActive = activeFeatures(s);
+        float pressWeight = 0.f, waitWeight = 0.f, bestSimilarity = 0.f;
+        float provenPressWeight = 0.f, provenWaitWeight = 0.f;
+        float bestProvenSimilarity = 0.f;
+        // Search the exact distance band and its neighbours. Each bucket is
+        // ranked and capped, so lookup work is bounded independently of total
+        // memory size.
+        uint32_t previousBucket = std::numeric_limits<uint32_t>::max();
+        for (int offset = -1; offset <= 1; ++offset) {
+            uint32_t key = memoryBucket(s, offset);
+            if (key == previousBucket) continue;
+            previousBucket = key;
+            for (int action = 0; action < 2; ++action) {
+                auto found = bucketIndex[action].find(key);
+                if (found == bucketIndex[action].end()) continue;
+                auto const& indices = found->second;
+                // Bucket vectors are ranked by proof strength, learned
+                // difficulty and recency, then capped at 64 entries. Scanning
+                // from the front keeps old proven lessons visible even after
+                // hundreds of newer observations land in the same bucket.
+                size_t take = std::min<size_t>(64, indices.size());
+                for (size_t n = 0; n < take; ++n) {
+                    size_t index = indices[n];
+                    if (index >= lessons[action].size()) continue;
+                    auto const& candidate = lessons[action][index];
+                    ActiveFeatures fallbackActive;
+                    ActiveFeatures const* candidateActive = nullptr;
+                    if (index < lessonActive[action].size())
+                        candidateActive = &lessonActive[action][index];
+                    else {
+                        fallbackActive = activeFeatures(candidate);
+                        candidateActive = &fallbackActive;
+                    }
+                    float sim = similaritySparse(s, candidate, queryActive, *candidateActive);
+                    if (sim < 0.48f) continue;
+                    bestSimilarity = std::max(bestSimilarity, sim);
+                    // A route that actually improved the level is stronger
+                    // evidence than a state merely observed on a failed run.
+                    uint8_t strength = index < lessonStrength[action].size()
+                        ? lessonStrength[action][index] : 1;
+                    float evidence = static_cast<float>(strength) / 4.f;
+                    // A weak failed-run observation can help the neural prior,
+                    // but it must never outvote a proven example by itself.
+                    float weight = sim * sim * sim * sim * evidence;
+                    if (action) pressWeight += weight;
+                    else waitWeight += weight;
+                    if (strength >= 4) {
+                        bestProvenSimilarity = std::max(bestProvenSimilarity, sim);
+                        if (action) provenPressWeight += weight;
+                        else provenWaitWeight += weight;
+                    }
+                }
+            }
+        }
+        float total = pressWeight + waitWeight;
+        if (total < 0.025f) return {};
+        // Weak failed-run examples still participate in the low-strength vote
+        // and in neural training, but they cannot dilute or manufacture the
+        // confidence of proven transfer. Calibrate confidence only from the
+        // proven subset; otherwise 100 weak examples could hide one old, valid
+        // lesson even when all 101 examples recommend the same action.
+        float provenTotal = provenPressWeight + provenWaitWeight;
+        if (provenTotal <= 0.f) return {true, pressWeight / total, 0.f};
+        float provenVote = provenPressWeight / provenTotal;
+        float provenConsensus = std::abs(provenVote - 0.5f) * 2.f;
+        float provenCoverage = std::clamp(provenTotal / 0.35f, 0.f, 1.f);
+        float confidence = bestProvenSimilarity * provenConsensus * provenCoverage;
+        return {true, provenVote, confidence};
+    }
+
+    float think(Sight const& s, int target = -1, float trainingWeight = 1.f) {
+        // Sparse input: process active cells only instead of multiplying the
+        // entire sensory grid for every hidden neuron.
         std::array<int, INPUTS> active{};
         int activeCount = 0;
         for (int i = 0; i < INPUTS; ++i)
@@ -181,43 +568,333 @@ struct Brain {
             h[j] = std::tanh(sum);
             out += h[j] * in[INPUTS + 1];
         }
+        out = std::clamp(out, -40.f, 40.f);
         float p = 1.f / (1.f + std::exp(-out));
-        if (target < 0) return p;
+        if (target >= 0) {
+            // Adam-style updates are substantially less sensitive to the order
+            // in which recently seen states arrive. Gradients are clipped and
+            // scaled by evidence strength so a failed run cannot overwrite a
+            // well-supported decision in a handful of updates.
+            if (adamM.size() != w.size()) {
+                adamM.assign(w.size(), 0.f);
+                adamV.assign(w.size(), 0.f);
+                optimizerStep = 0;
+                beta1Power = 1.f;
+                beta2Power = 1.f;
+            }
+            ++optimizerStep;
+            const float beta1 = 0.9f, beta2 = 0.999f;
+            beta1Power *= beta1;
+            beta2Power *= beta2;
+            const float rate = 0.0045f;
+            const float weight = std::clamp(trainingWeight, 0.08f, 1.f);
+            const float delta = std::clamp((p - static_cast<float>(target)) * weight, -1.f, 1.f);
+            // Recurrence is mathematically equivalent to beta^step but avoids
+            // two expensive pow() calls for every sampled lesson.
+            const float correction1 = 1.f - beta1Power;
+            const float correction2 = 1.f - beta2Power;
+            auto update = [&](size_t index, float gradient) {
+                gradient = std::clamp(gradient, -2.f, 2.f);
+                adamM[index] = beta1 * adamM[index] + (1.f - beta1) * gradient;
+                adamV[index] = beta2 * adamV[index] + (1.f - beta2) * gradient * gradient;
+                float m = adamM[index] / correction1;
+                float v = adamV[index] / correction2;
+                w[index] -= rate * m / (std::sqrt(v) + 1.0e-8f);
+            };
+            update(w.size() - 1, delta);
+            for (int j = 0; j < HIDDEN; ++j) {
+                size_t base = static_cast<size_t>(j) * (INPUTS + 2);
+                float* in = &w[base];
+                float outputWeight = in[INPUTS + 1];
+                float hiddenDelta = delta * outputWeight * (1.f - h[j] * h[j]);
+                update(base + INPUTS + 1, delta * h[j]);
+                update(base + INPUTS, hiddenDelta);
+                for (int k = 0; k < activeCount; ++k)
+                    update(base + static_cast<size_t>(active[k]), hiddenDelta);
+            }
+            return p;
+        }
 
-        float step = 0.045f * (target - p);
-        w.back() += step;
-        for (int j = 0; j < HIDDEN; ++j) {
-            float* in = &w[j * (INPUTS + 2)];
-            float back = step * in[INPUTS + 1] * (1.f - h[j] * h[j]);
-            in[INPUTS + 1] += step * h[j];
-            in[INPUTS] += back;
-            for (int k = 0; k < activeCount; ++k) in[active[k]] += back;
+        lastRecallConfidence = 0.f;
+        lastRecallKind = 0;
+        auto exact = known.find(s.v);
+        if (exact != known.end() && confirmed.contains(s.v)) {
+            ++exactRecallHits;
+            lastRecallKind = 2;
+            lastRecallConfidence = 1.f;
+            return exact->second ? 0.995f : 0.005f;
+        }
+
+        Recall recall{};
+        if (fuzzyRecallEnabled) {
+            auto cached = fuzzyRecallCache.find(s.v);
+            if (cached != fuzzyRecallCache.end()) {
+                recall = cached->second;
+                ++fuzzyCacheHits;
+            } else {
+                recall = fuzzyRecall(s);
+                if (fuzzyRecallCache.size() >= MAX_FUZZY_CACHE && !fuzzyRecallCacheOrder.empty()) {
+                    fuzzyRecallCache.erase(fuzzyRecallCacheOrder.front());
+                    fuzzyRecallCacheOrder.pop_front();
+                }
+                fuzzyRecallCache.emplace(s.v, recall);
+                fuzzyRecallCacheOrder.push_back(s.v);
+            }
+        }
+        if (recall.found && recall.confidence >= 0.30f) {
+            ++fuzzyRecallHits;
+            lastRecallKind = 1;
+            lastRecallConfidence = recall.confidence;
+            // High-confidence transferred knowledge can guide a new section,
+            // while uncertain neighbours remain a small prior rather than an
+            // unconditional command.
+            float mix = std::clamp((recall.confidence - 0.42f) * 1.45f, 0.f, 0.72f);
+            p = p * (1.f - mix) + recall.pressProbability * mix;
+        } else {
+            ++recallMisses;
         }
         return p;
+    }
+
+    void rebuildActiveCache(int action) {
+        lessonActive[action].clear();
+        lessonActive[action].reserve(lessons[action].size());
+        for (auto const& lesson : lessons[action])
+            lessonActive[action].push_back(activeFeatures(lesson));
+    }
+
+    static constexpr size_t MAX_RECALLS_PER_BUCKET = 64;
+
+    void pruneBucket(int action, uint32_t key) {
+        auto found = bucketIndex[action].find(key);
+        if (found == bucketIndex[action].end()) return;
+        auto& indices = found->second;
+        if (indices.size() <= MAX_RECALLS_PER_BUCKET) return;
+        auto rank = [&](size_t index) {
+            int strength = index < lessonStrength[action].size()
+                ? lessonStrength[action][index] : 1;
+            int priority = index < lessonPriority[action].size()
+                ? lessonPriority[action][index] : 128;
+            // Proven evidence always outranks an unproven observation. Within
+            // the same evidence class, difficult and recent examples survive.
+            return (strength >= 4 ? 1000000 : 0) + strength * 10000
+                + priority * 10 + static_cast<int>(std::min<size_t>(index, 9999));
+        };
+        std::stable_sort(indices.begin(), indices.end(), [&](size_t a, size_t b) {
+            return rank(a) > rank(b);
+        });
+        indices.resize(MAX_RECALLS_PER_BUCKET);
+    }
+
+    void rebuildBucket(int action) {
+        bucketIndex[action].clear();
+        for (size_t i = 0; i < lessons[action].size(); ++i)
+            bucketIndex[action][memoryBucket(lessons[action][i])].push_back(i);
+        std::vector<uint32_t> keys;
+        keys.reserve(bucketIndex[action].size());
+        for (auto const& entry : bucketIndex[action]) keys.push_back(entry.first);
+        for (uint32_t key : keys) pruneBucket(action, key);
     }
 
     void remember(Sight const& s, bool press, bool proven = false) {
         auto old = known.find(s.v);
         if (old != known.end()) {
-            if (!proven || old->second == press) return;
-            std::erase_if(lessons[old->second], [&](Sight const& o) { return o.v == s.v; });
+            if (old->second == press) {
+                if (proven) {
+                    confirmed.insert(s.v);
+                    auto const& list = lessons[press ? 1 : 0];
+                    auto found = std::find_if(list.begin(), list.end(), [&](Sight const& item) {
+                        return item.v == s.v;
+                    });
+                    if (found != list.end()) {
+                        size_t index = static_cast<size_t>(std::distance(list.begin(), found));
+                        if (index < lessonStrength[press ? 1 : 0].size())
+                            lessonStrength[press ? 1 : 0][index] = 4;
+                    }
+                    fuzzyRecallCache.clear();
+                    fuzzyRecallCacheOrder.clear();
+                }
+                return;
+            }
+            // Only a proven contradictory example can replace a previous
+            // decision. An unconfirmed failed run is not allowed to flip a
+            // known lesson simply because it happened to see another action.
+            if (!proven) return;
+            int oldAction = old->second ? 1 : 0;
+            auto& oldLessons = lessons[oldAction];
+            auto& oldStrength = lessonStrength[oldAction];
+            for (size_t i = 0; i < oldLessons.size(); ++i) {
+                if (oldLessons[i].v != s.v) continue;
+                oldLessons.erase(oldLessons.begin() + static_cast<std::ptrdiff_t>(i));
+                if (i < lessonActive[oldAction].size())
+                    lessonActive[oldAction].erase(lessonActive[oldAction].begin() + static_cast<std::ptrdiff_t>(i));
+                if (i < oldStrength.size()) oldStrength.erase(oldStrength.begin() + static_cast<std::ptrdiff_t>(i));
+                if (i < lessonPriority[oldAction].size())
+                    lessonPriority[oldAction].erase(lessonPriority[oldAction].begin() + static_cast<std::ptrdiff_t>(i));
+                break;
+            }
+            known.erase(old);
+            confirmed.erase(s.v);
+            fuzzyRecallCache.clear();
+            fuzzyRecallCacheOrder.clear();
+            rebuildBucket(oldAction);
+            recent[oldAction].clear();
+        }
+
+        fuzzyRecallCache.clear();
+        fuzzyRecallCacheOrder.clear();
+        int action = press ? 1 : 0;
+        auto& list = lessons[action];
+        auto& strengths = lessonStrength[action];
+        uint8_t incomingStrength = proven ? 4 : 1;
+        size_t slot = list.size();
+        bool bucketWasRebuilt = false;
+        if (list.size() >= 5000) {
+            uint8_t weakest = 255;
+            std::vector<size_t> replaceable;
+            for (size_t i = 0; i < strengths.size(); ++i) {
+                if (strengths[i] < weakest) {
+                    weakest = strengths[i];
+                    replaceable.clear();
+                    replaceable.push_back(i);
+                } else if (strengths[i] == weakest) {
+                    replaceable.push_back(i);
+                }
+            }
+            if (replaceable.empty() || incomingStrength < weakest) return;
+            if (weakest >= 4) {
+                // A proven incoming lesson may replace a fully mastered, low-
+                // priority proven lesson. This keeps memory from freezing at
+                // 5,000 entries forever, while hard/protected proven examples
+                // remain safe and unproven observations still cannot evict them.
+                if (!proven) return;
+                uint8_t lowestPriority = 255;
+                size_t lowestIndex = list.size();
+                for (size_t i = 0; i < list.size(); ++i) {
+                    uint8_t priority = i < lessonPriority[action].size()
+                        ? lessonPriority[action][i] : 128;
+                    if (priority < lowestPriority) {
+                        lowestPriority = priority;
+                        lowestIndex = i;
+                    }
+                }
+                // New lessons start with neutral priority 128. Replace only a
+                // proven memory that the learner already predicts reliably.
+                if (lowestIndex >= list.size() || lowestPriority >= 128) return;
+                slot = lowestIndex;
+            } else {
+                slot = replaceable[rng() % replaceable.size()];
+            }
+            known.erase(list[slot].v);
+            confirmed.erase(list[slot].v);
+            list[slot] = s;
+            if (lessonActive[action].size() == list.size())
+                lessonActive[action][slot] = activeFeatures(s);
+            else rebuildActiveCache(action);
+            strengths[slot] = incomingStrength;
+            if (slot < lessonPriority[action].size()) lessonPriority[action][slot] = 128;
+            rebuildBucket(action);
+            bucketWasRebuilt = true;
+            recent[action].clear();
+        } else {
+            list.push_back(s);
+            if (lessonActive[action].size() + 1 == list.size())
+                lessonActive[action].push_back(activeFeatures(s));
+            else rebuildActiveCache(action);
+            strengths.push_back(incomingStrength);
+            lessonPriority[action].push_back(128);
         }
         known[s.v] = press;
-        auto& list = lessons[press ? 1 : 0];
-        if (list.size() < 5000) {
-            list.push_back(s);
-            return;
+        if (proven) confirmed.insert(s.v);
+        uint32_t bucket = memoryBucket(s);
+        // A full-bank replacement rebuilt the complete bucket index already.
+        // Appending again here used to duplicate the replacement slot, giving
+        // that single lesson extra voting weight during fuzzy sight-reading.
+        if (!bucketWasRebuilt) bucketIndex[action][bucket].push_back(slot);
+        pruneBucket(action, bucket);
+        recent[action].push_back(slot);
+        if (recent[action].size() > 2048)
+            recent[action].erase(recent[action].begin(), recent[action].begin() + 1024);
+    }
+
+    // Queue training work instead of doing tens of thousands of updates on the
+    // death callback. The game loop drains a small slice each frame, keeping
+    // input transitions responsive while retaining the same total training
+    // budget. The pending count is persisted so a quit does not lose the queue.
+    void queueStudy(int times) {
+        if (times <= 0) return;
+        pendingStudyUpdates = std::clamp(pendingStudyUpdates + times, 0, 200000);
+    }
+
+    int studySlice(int budget) {
+        int count = std::min(std::max(0, budget), pendingStudyUpdates);
+        for (int i = 0; i < count; ++i) {
+            int action = i & 1;
+            if (lessons[action].empty() && !lessons[1 - action].empty()) action = 1 - action;
+            auto& list = lessons[action];
+            if (list.empty()) continue;
+
+            size_t index = rng() % list.size();
+            int choice = static_cast<int>(rng() % 100);
+            if (choice < 55 && !recent[action].empty()) {
+                index = recent[action][rng() % recent[action].size()];
+            } else if (choice < 80) {
+                // Prefer a proven example for a quarter of updates. Bounded
+                // rejection keeps the cost predictable at full memory.
+                for (int tries = 0; tries < 12; ++tries) {
+                    size_t candidate = rng() % list.size();
+                    if (candidate < lessonStrength[action].size()
+                        && lessonStrength[action][candidate] >= 4) {
+                        index = candidate;
+                        break;
+                    }
+                }
+            } else {
+                // Small-candidate prioritized replay: sample a fixed handful,
+                // then choose probabilistically by stored prediction error.
+                // This is much cheaper than scanning all 5,000 memories each
+                // update and still focuses learning on difficult examples.
+                float totalPriority = 0.f;
+                std::array<size_t, 8> candidates{};
+                std::array<float, 8> weights{};
+                for (size_t j = 0; j < candidates.size(); ++j) {
+                    candidates[j] = rng() % list.size();
+                    uint8_t priority = candidates[j] < lessonPriority[action].size()
+                        ? lessonPriority[action][candidates[j]] : 128;
+                    uint8_t evidence = candidates[j] < lessonStrength[action].size()
+                        ? lessonStrength[action][candidates[j]] : 1;
+                    weights[j] = std::pow(static_cast<float>(priority) / 255.f, 0.6f)
+                        * (0.65f + 0.35f * static_cast<float>(evidence) / 4.f);
+                    totalPriority += weights[j];
+                }
+                if (totalPriority > 0.f) {
+                    float pickValue = std::uniform_real_distribution<float>(0.f, totalPriority)(rng);
+                    for (size_t j = 0; j < candidates.size(); ++j) {
+                        pickValue -= weights[j];
+                        if (pickValue <= 0.f) { index = candidates[j]; break; }
+                    }
+                }
+            }
+            if (index < list.size()) {
+                float strength = index < lessonStrength[action].size()
+                    ? static_cast<float>(lessonStrength[action][index]) / 4.f : 0.25f;
+                float prediction = think(list[index], action, strength);
+                float error = std::abs(static_cast<float>(action) - prediction);
+                float oldPriority = index < lessonPriority[action].size()
+                    ? static_cast<float>(lessonPriority[action][index]) / 255.f : 0.5f;
+                float nextPriority = std::clamp(oldPriority * 0.88f
+                    + (0.12f * (0.10f + error)), 0.08f, 1.f);
+                if (index < lessonPriority[action].size())
+                    lessonPriority[action][index] = static_cast<uint8_t>(std::lround(nextPriority * 255.f));
+            }
         }
-        auto& slot = list[rng() % list.size()];
-        known.erase(slot.v);
-        slot = s;
+        pendingStudyUpdates -= count;
+        return count;
     }
 
     void study(int times) {
-        for (int i = 0; i < times; ++i) {
-            auto& list = lessons[i & 1];
-            if (!list.empty()) think(list[rng() % list.size()], i & 1);
-        }
+        queueStudy(times);
+        while (pendingStudyUpdates > 0) studySlice(4096);
     }
 
     // Initial bias: test a broad range of distances and spike groupings.
@@ -228,18 +905,113 @@ struct Brain {
                 s.v[CELLS] = 1;
                 for (int i = 0; i < count; ++i)
                     s.add(dx + 28.f * i, 0.f, 1);
-                // The target band is intentionally broad; actual level outcomes
-                // refine it during play rather than hard-coding one perfect frame.
                 remember(s, dx >= 28 - 4 * count && dx <= 112 - 10 * count);
             }
         }
-        study(45000);
+        queueStudy(12000);
     }
 
-    // Import the 6.6 brain without modifying brain6.txt. The first six player
-    // features and the object grid retain their original indices, so old hidden
-    // weights can be copied directly and the new mode/velocity inputs start
-    // with the constructor's small random weights.
+    void readProofs(std::istream& in) {
+        in.clear();
+        std::string magic;
+        int version = 0;
+        size_t count = 0;
+        if (!(in >> magic) || magic != "GDAIBRAIN8") return;
+        if (!(in >> version >> count) || version != 1 || count > 10000) return;
+        for (size_t n = 0; n < count; ++n) {
+            Sight state;
+            int feature = 0;
+            bool terminated = false;
+            while (in >> feature) {
+                if (feature < 0) { terminated = true; break; }
+                if (feature < INPUTS) state.v[feature] = 1;
+            }
+            if (!terminated) break;
+            auto knownState = known.find(state.v);
+            if (knownState != known.end()) {
+                confirmed.insert(state.v);
+                int action = knownState->second ? 1 : 0;
+                auto found = std::find_if(lessons[action].begin(), lessons[action].end(),
+                    [&](Sight const& item) { return item.v == state.v; });
+                if (found != lessons[action].end()) {
+                    size_t index = static_cast<size_t>(std::distance(lessons[action].begin(), found));
+                    if (index < lessonStrength[action].size()) lessonStrength[action][index] = 4;
+                }
+            }
+        }
+        std::string rngMarker;
+        if (in >> rngMarker && rngMarker == "RNG") {
+            if (!(in >> rng)) rng.seed(1);
+        }
+        std::string metadataMagic;
+        int metadataVersion = 0;
+        int pending = 0;
+        if (in >> metadataMagic && metadataMagic == "GDAIBRAIN9"
+            && in >> metadataVersion >> pending && metadataVersion == 1) {
+            pendingStudyUpdates = std::clamp(pending, 0, 200000);
+            for (int action = 0; action < 2; ++action) {
+                size_t count = 0;
+                if (!(in >> count) || count > 5000) {
+                    pendingStudyUpdates = 0;
+                    break;
+                }
+                for (size_t i = 0; i < count; ++i) {
+                    int value = 1;
+                    if (!(in >> value)) { pendingStudyUpdates = 0; break; }
+                    if (i < lessonStrength[action].size())
+                        lessonStrength[action][i] = static_cast<uint8_t>(std::clamp(value, 1, 4));
+                }
+            }
+        }
+        std::string priorityMagic;
+        int priorityVersion = 0;
+        if (in >> priorityMagic && priorityMagic == "GDAIBRAIN10"
+            && in >> priorityVersion && priorityVersion == 1) {
+            for (int action = 0; action < 2; ++action) {
+                size_t count = 0;
+                if (!(in >> count) || count > 5000) break;
+                for (size_t i = 0; i < count; ++i) {
+                    int value = 128;
+                    if (!(in >> value)) break;
+                    if (i < lessonPriority[action].size())
+                        lessonPriority[action][i] = static_cast<uint8_t>(std::clamp(value, 1, 255));
+                }
+            }
+        }
+        std::string optimizerMagic;
+        int optimizerVersion = 0;
+        uint64_t savedStep = 0;
+        float savedBeta1Power = 1.f, savedBeta2Power = 1.f;
+        size_t optimizerCount = 0;
+        if (in >> optimizerMagic && optimizerMagic == "GDAIBRAIN11"
+            && in >> optimizerVersion >> savedStep >> savedBeta1Power
+                >> savedBeta2Power >> optimizerCount && optimizerVersion == 1) {
+            if (optimizerCount == w.size() && std::isfinite(savedBeta1Power)
+                && std::isfinite(savedBeta2Power) && savedBeta1Power > 0.f
+                && savedBeta1Power <= 1.f && savedBeta2Power > 0.f
+                && savedBeta2Power <= 1.f) {
+                std::vector<float> loadedM(optimizerCount), loadedV(optimizerCount);
+                bool valid = true;
+                for (size_t i = 0; i < optimizerCount; ++i) {
+                    if (!(in >> loadedM[i] >> loadedV[i])
+                        || !std::isfinite(loadedM[i]) || !std::isfinite(loadedV[i])
+                        || std::abs(loadedM[i]) > 1000.f || loadedV[i] < 0.f
+                        || loadedV[i] > 1000.f) {
+                        valid = false;
+                        break;
+                    }
+                }
+                if (valid) {
+                    adamM = std::move(loadedM);
+                    adamV = std::move(loadedV);
+                    optimizerStep = savedStep;
+                    beta1Power = savedBeta1Power;
+                    beta2Power = savedBeta2Power;
+                }
+            }
+        }
+    }
+
     void readLegacy(std::istream& in) {
         Brain fresh;
         *this = std::move(fresh);
@@ -268,11 +1040,16 @@ struct Brain {
                 if (index < LEGACY_INPUTS) lesson.v[index] = 1;
             }
             if (!terminated) break;
-            remember(lesson, press != 0);
+            remember(lesson, (press & 1) != 0, press >= 2);
         }
+        readProofs(in);
     }
 
     void write(std::ostream& out) const {
+        // Preserve enough digits for a true float round-trip. The default
+        // ostream precision (six significant digits) slowly perturbed weights
+        // on every restart and made long-running learning less stable.
+        out << std::setprecision(std::numeric_limits<float>::max_digits10);
         for (float x : w) out << x << ' ';
         for (int press = 0; press < 2; ++press) {
             for (auto const& s : lessons[press]) {
@@ -282,9 +1059,43 @@ struct Brain {
                 out << " -1";
             }
         }
+        out << "\nGDAIBRAIN8 1 " << confirmed.size() << '\n';
+        for (auto const& key : confirmed) {
+            for (int i = 0; i < INPUTS; ++i)
+                if (key[i]) out << i << ' ';
+            out << "-1\n";
+        }
+        out << "RNG\n" << rng << '\n';
+        out << "GDAIBRAIN9 1 " << pendingStudyUpdates << ' ';
+        for (int action = 0; action < 2; ++action) {
+            out << lessonStrength[action].size();
+            for (uint8_t strength : lessonStrength[action]) out << ' ' << static_cast<int>(strength);
+            out << ' ';
+        }
+        out << "\nGDAIBRAIN10 1 ";
+        for (int action = 0; action < 2; ++action) {
+            out << lessonPriority[action].size();
+            for (uint8_t priority : lessonPriority[action]) out << ' ' << static_cast<int>(priority);
+            out << ' ';
+        }
+        out << "\nGDAIBRAIN11 1 " << optimizerStep << ' ' << beta1Power << ' '
+            << beta2Power << ' ';
+        size_t optimizerCount = adamM.size() == w.size() && adamV.size() == w.size()
+            ? w.size() : 0;
+        out << optimizerCount;
+        for (size_t i = 0; i < optimizerCount; ++i)
+            out << ' ' << adamM[i] << ' ' << adamV[i];
+        out << '\n';
     }
 
     void read(std::istream& in) {
+        fuzzyRecallCache.clear();
+        fuzzyRecallCacheOrder.clear();
+        fuzzyCacheHits = 0;
+        adamM.clear();
+        adamV.clear();
+        optimizerStep = 0;
+        beta1Power = beta2Power = 1.f;
         for (auto& x : w) {
             if (!(in >> x) || !std::isfinite(x) || std::abs(x) > 1000.f) {
                 *this = Brain();
@@ -293,7 +1104,8 @@ struct Brain {
             }
         }
         int press, i;
-        while (in >> press) {
+        size_t loadedLessons = 0;
+        while (loadedLessons < 10000 && in >> press) {
             Sight s;
             bool terminated = false;
             while (in >> i) {
@@ -301,12 +1113,135 @@ struct Brain {
                 if (i < INPUTS) s.v[i] = 1;
             }
             if (!terminated) break; // ignore a truncated final lesson
-            remember(s, press != 0);
+            remember(s, (press & 1) != 0, press >= 2);
+            ++loadedLessons;
         }
+        readProofs(in);
+    }
+};
+
+// Per-level mutation portfolio. Instead of rotating through every edit type
+// forever, the learner measures which families improve progress for each
+// movement mode and uses an upper-confidence-bound policy to allocate future
+// attempts. Every family still gets an initial trial, so an early unlucky
+// result cannot permanently disable an operator.
+struct MutationBandit {
+    static constexpr int ARMS = 6;
+    using Counts = std::array<std::array<uint32_t, ARMS>, MODE_COUNT>;
+    using Rewards = std::array<std::array<double, ARMS>, MODE_COUNT>;
+    Counts trials{};
+    Rewards rewardSums{};
+
+    int choose(int mode, std::mt19937& rng, int availableArms = ARMS) const {
+        availableArms = std::clamp(availableArms, 1, ARMS);
+        uint8_t mask = static_cast<uint8_t>((1u << availableArms) - 1u);
+        return chooseMasked(mode, rng, mask);
+    }
+
+    int chooseMasked(int mode, std::mt19937& rng, uint8_t allowedMask) const {
+        mode = std::clamp(mode, 0, MODE_COUNT - 1);
+        allowedMask &= static_cast<uint8_t>((1u << ARMS) - 1u);
+        if (allowedMask == 0) return -1;
+        uint64_t total = 0;
+        for (int arm = 0; arm < ARMS; ++arm)
+            if (allowedMask & (1u << arm)) total += trials[mode][arm];
+        for (int arm = 0; arm < ARMS; ++arm)
+            if ((allowedMask & (1u << arm)) && trials[mode][arm] == 0) return arm;
+
+        double bestScore = -std::numeric_limits<double>::infinity();
+        int bestArm = -1;
+        for (int arm = 0; arm < ARMS; ++arm) {
+            if ((allowedMask & (1u << arm)) == 0) continue;
+            double count = static_cast<double>(trials[mode][arm]);
+            double mean = rewardSums[mode][arm] / count;
+            double explore = std::sqrt(2.0 * std::log(static_cast<double>(total) + 1.0) / count);
+            double score = mean + explore;
+            if (score > bestScore) { bestScore = score; bestArm = arm; }
+            else if (std::abs(score - bestScore) < 1.0e-12 && (rng() & 1u)) bestArm = arm;
+        }
+        return bestArm;
+    }
+
+    void observe(int mode, int arm, double reward) {
+        mode = std::clamp(mode, 0, MODE_COUNT - 1);
+        if (arm < 0 || arm >= ARMS || !std::isfinite(reward)) return;
+        reward = std::clamp(reward, 0.0, 1.0);
+        auto& count = trials[mode][arm];
+        auto& sum = rewardSums[mode][arm];
+        // Keep the statistic numerically bounded during very long sessions.
+        if (count >= 1000000u) {
+            count /= 2u;
+            sum *= 0.5;
+        }
+        ++count;
+        sum += reward;
+    }
+
+    double averageReward(int mode, int arm) const {
+        mode = std::clamp(mode, 0, MODE_COUNT - 1);
+        if (arm < 0 || arm >= ARMS || trials[mode][arm] == 0) return 0.0;
+        return rewardSums[mode][arm] / static_cast<double>(trials[mode][arm]);
     }
 };
 
 struct Press { int start, length; int mode = -1; }; // mode -1 is legacy/unbound
+
+// A compact, testable description of the player's state during an accepted
+// route. The trace is diagnostic evidence: it never changes the controls.
+struct TraceSample {
+    int step = 0;
+    float x = 0.f, y = 0.f, vy = 0.f;
+    int mode = Cube;
+    bool grounded = false, inputDown = false;
+};
+
+struct TraceComparison {
+    bool comparable = false;
+    bool drift = false;
+    bool earlyEnd = false;
+    int compared = 0;
+    int firstDrift = -1;
+    float maxPositionDelta = 0.f;
+};
+
+inline TraceComparison compareTraces(std::vector<TraceSample> const& expected,
+                                     std::vector<TraceSample> const& actual) {
+    TraceComparison result;
+    if (expected.empty() || actual.empty()) return result;
+
+    size_t e = 0, a = 0;
+    while (e < expected.size() && a < actual.size()) {
+        auto const& x = expected[e];
+        auto const& y = actual[a];
+        if (x.step < y.step) { ++e; continue; }
+        if (y.step < x.step) { ++a; continue; }
+        ++result.compared;
+        float dx = std::abs(x.x - y.x);
+        float dy = std::abs(x.y - y.y);
+        float dv = std::abs(x.vy - y.vy);
+        result.maxPositionDelta = std::max(result.maxPositionDelta, std::max(dx, dy));
+        if (!result.drift && (x.mode != y.mode || x.grounded != y.grounded
+            || x.inputDown != y.inputDown || dx > 3.5f || dy > 5.5f || dv > 5.f)) {
+            result.drift = true;
+            result.firstDrift = x.step;
+        }
+        ++e;
+        ++a;
+    }
+
+    result.comparable = result.compared >= 2;
+    // A replay which terminates well before the accepted trace is itself a
+    // divergence, even when it dies before enough samples exist for a normal
+    // position comparison (the old implementation reported only "too few").
+    int expectedEnd = expected.back().step;
+    int actualEnd = actual.back().step;
+    if (expectedEnd - actualEnd >= 4) {
+        result.earlyEnd = true;
+        result.drift = true;
+        if (result.firstDrift < 0) result.firstDrift = actualEnd + 4;
+    }
+    return result;
+}
 
 class Search {
 public:
@@ -317,25 +1252,55 @@ public:
     char const* doing = "starting";
     char const* technique = "none yet";
     float wait = 0.5f, jump = 0.5f;
+    MutationBandit mutationBandit;
 
     void clear() { *this = Search(); }
 
     void setAnchor(int step) { anchorStep = std::max(0, step); }
+    void setTimingRefinementEnabled(bool enabled) {
+        timingRefinementEnabled = enabled;
+        if (!enabled) refinementActive = false;
+    }
     int getAnchor() const { return anchorStep; }
     int targetStep() const { return frontierTargetStep; }
     int targetKind() const { return frontierTargetKind; }
     int targetInTicks(int currentStep) const {
         return frontierTargetStep < 0 ? -1 : frontierTargetStep - currentStep;
     }
+    float estimatedHorizontalSpeed() const { return estimatedSpeedPerTick; }
+    float horizontalSpeedUncertainty() const { return estimatedSpeedVariance; }
+    int baselineDriftStreak() const { return baselineDriftStreakCount; }
     int experimentCount() const { return experiments; }
     int duplicateCount() const { return duplicateCandidates; }
     int releaseGapCount() const { return static_cast<int>(released.size()); }
     int lastCandidateStart() const { return candidateStart; }
     int lastCandidateLength() const { return candidateLength; }
     int lastCandidateMode() const { return candidateMode; }
+    int refinementRemaining() const { return refinementActive ? std::max(0, 22 - refinementCursor) : 0; }
+    bool isRefiningTiming() const { return refinementActive; }
     int motionStallEvents() const { return stallEvents; }
     int currentControlMode() const { return frontierMode; }
     int modeSwitchEvents() const { return modeSwitchEventsCount; }
+    bool isBaselineReplay() const { return baselineReplayAttempt; }
+
+    // Stable signature for the accepted path. It intentionally excludes the
+    // temporary candidate's forced/release windows so callers can compare a
+    // replay against the path that was actually accepted and saved.
+    uint64_t bestFingerprint() const {
+        uint64_t hash = 0xCBF29CE484222325ULL;
+        auto mix = [&](uint64_t value) {
+            hash = (hash ^ value) * 0x100000001B3ULL;
+        };
+        mix(static_cast<uint64_t>(bestStep));
+        mix(static_cast<uint64_t>(best.size()));
+        for (auto const& p : best) {
+            mix(static_cast<uint64_t>(std::max(0, p.start)));
+            mix(static_cast<uint64_t>(std::max(0, p.length)));
+            mix(static_cast<uint64_t>(p.mode + 2));
+        }
+        return hash;
+    }
+
     void setRandomSeed(uint32_t seed) { rng.seed(seed); }
 
     void begin(bool watch) {
@@ -344,6 +1309,15 @@ public:
         seen.clear();
         original.clear();
         watching = watch;
+        candidateActive = false;
+        candidateOperator = -1;
+        candidateOperatorMode = frontierMode;
+        refinementPending = false;
+        refinementPendingCursor = -1;
+        baselineReplayAttempt = !watch && !beaten && stuck == 0
+            && (!best.empty() || bestStep > 0);
+        bestCursor = 0;
+        replayUntilStep = bestStep;
         held = choice = false;
         forced.clear();
         released.clear();
@@ -353,7 +1327,7 @@ public:
         attemptTargetMode = -1;
         previousSampleStep = -1;
         previousSampleX = 0.f;
-        estimatedSpeedPerTick = 0.f;
+        resetSpeedEstimate();
         brainHoldTicks = 0;
         brainReleaseTicks = 0;
         lastBrainWasFlying = false;
@@ -373,6 +1347,7 @@ public:
         technique = "following the best path";
         if (watch) {
             clearRetryCandidate();
+            refreshReplayCache();
             return;
         }
 
@@ -383,29 +1358,42 @@ public:
         if (beaten && !best.empty()) {
             original = best;
             int i = pick(0, static_cast<int>(best.size()) - 1);
-            if (pick(0, 1)) {
-                int oldStart = best[i].start;
+            int oldStart = best[i].start;
+            int oldLength = best[i].length;
+            int oldMode = best[i].mode;
+            bool removeInput = pick(0, 1) != 0;
+            if (removeInput) {
                 best.erase(best.begin() + i);
                 cut = std::max(anchorStep, oldStart - 2);
                 technique = "removing an unnecessary input";
             } else {
-                int oldStart = best[i].start;
                 best[i].start = std::max(anchorStep, best[i].start + pick(-8, 8));
                 best[i].length = std::clamp(best[i].length + pick(-8, 24), 1, 240);
                 cut = std::max(anchorStep, std::min(oldStart, best[i].start) - 2);
                 technique = "optimising the winning path";
             }
+            std::stable_sort(best.begin(), best.end(), [](Press const& a, Press const& b) {
+                return a.start < b.start;
+            });
+            candidateStart = oldStart;
+            candidateLength = oldLength;
+            candidateMode = removeInput ? 3 : 9;
+            candidateControlMode = oldMode >= 0 ? oldMode : frontierMode;
+            candidateActive = true;
             snapshotCandidate();
+            refreshReplayCache();
             return;
         }
 
         if (stuck == 0) {
             cut = std::max(anchorStep, bestStep - 240);
             technique = "reading the next section";
+            refreshReplayCache();
             return;
         }
 
         proposeCandidate();
+        refreshReplayCache();
     }
 
     template <class Sense>
@@ -428,7 +1416,7 @@ public:
                 attemptTargetKind = -1;
                 attemptTargetMode = -1;
                 previousSampleStep = -1;
-                estimatedSpeedPerTick = 0.f;
+                resetSpeedEstimate();
             }
             lastControlMode = effectiveMode;
             frontierMode = effectiveMode;
@@ -438,26 +1426,30 @@ public:
         // net to decide again, so edited timings were saved but never executed.
         // Replaying the candidate schedule makes every timing/hold/removal edit
         // real. Neural exploration is reserved for the section beyond the frontier.
-        int replayUntil = bestStep;
-        bool hasModeSchedule = false;
-        for (auto const& p : best) {
-            replayUntil = std::max(replayUntil, p.start + p.length - 1);
-            if (p.mode < 0 || p.mode == effectiveMode) hasModeSchedule = true;
-        }
-        // If a best path was learned only in cube and then enters an unseen ship
-        // section, do not replay cube's wait/jump decisions as though ship physics
-        // were already known. Start mode-aware learning immediately in that mode.
+        // A saved route includes its neutral (released) intervals too. Do not
+        // switch back to neural decisions just because the next saved press is
+        // tagged for a different mode. That old gate could inject an unplanned
+        // jump before a later ship/wave action and make a supposedly identical
+        // replay behave differently on the first spike.
+        bool hasRecordedPath = bestStep > 0 || !best.empty();
         bool knownPath = watching || beaten
-            || (step <= replayUntil && hasModeSchedule)
+            || (step <= replayUntilStep && hasRecordedPath)
             // An edited candidate can intentionally contain no presses (for
             // example, testing removal of the only same-height jump). It must
             // still replay as an empty schedule instead of falling back to the
             // neural policy and silently reintroducing the removed input.
             || !original.empty() || !forced.empty() || !released.empty();
         if (knownPath) {
-            doing = beaten ? "replaying the winning path" : "replaying the candidate path";
-            for (auto& p : best) {
-                if (step >= p.start && step < p.start + p.length) {
+            doing = beaten ? "replaying the winning path" : "replaying the saved path";
+            // The path is sorted at creation/load time. Advance a cursor instead
+            // of scanning every saved interval on every physics tick. This keeps
+            // long-level replay cost close to O(1) per tick.
+            while (bestCursor < best.size()
+                && best[bestCursor].start + best[bestCursor].length <= step)
+                ++bestCursor;
+            for (size_t i = bestCursor; i < best.size() && best[i].start <= step; ++i) {
+                auto& p = best[i];
+                if (step < p.start + p.length) {
                     // Bind old 6.6 schedules to the mode in which each interval
                     // first executes. A cube hold can no longer leak through a
                     // portal and become a permanent ship thrust input.
@@ -476,7 +1468,7 @@ public:
                 seen.push_back({step, key, press});
             }
         } else {
-            int decisionInterval = (effectiveMode == Ship || effectiveMode == Wave) ? 2 : 4;
+            int decisionInterval = decisionCadence(effectiveMode, targetInTicks(step));
             if (step % decisionInterval == 0 && brainReleaseTicks == 0) {
                 Sight key = sense();
                 updateTargetEstimate(step, key, objectAwareTargets);
@@ -503,10 +1495,17 @@ public:
                 // non-neutral visual steering decision in the same control tick.
                 float uncertainty = 1.f - std::abs(jump - 0.5f) * 2.f;
                 float exploreRate = std::clamp(
-                    0.16f + uncertainty * 0.58f + std::min(stuck, 40) * 0.004f,
-                    0.16f, 0.84f);
+                    0.08f + uncertainty * 0.52f + std::min(stuck, 40) * 0.004f,
+                    0.08f, 0.72f);
                 if (effectiveMode == Ship || effectiveMode == Wave)
-                    exploreRate = std::min(exploreRate, 0.12f + std::min(stuck, 30) * 0.006f);
+                    exploreRate = std::min(exploreRate, 0.08f + std::min(stuck, 30) * 0.006f);
+                // Do not randomly overwrite a high-confidence memory read. New
+                // and uncertain states still explore aggressively; exact or
+                // strongly transferred knowledge is replayed consistently.
+                if (brain.recallKind() == 2)
+                    exploreRate = std::min(exploreRate, 0.015f);
+                else if (brain.recallKind() == 1 && brain.recallConfidence() >= 0.70f)
+                    exploreRate = std::min(exploreRate, 0.055f);
                 if (!visuallyGuided && pick(0, 999) < static_cast<int>(exploreRate * 1000.f)) {
                     choice = pick(0, 1) != 0;
                     doing = "exploring a different input";
@@ -613,8 +1612,39 @@ public:
 
     bool end(int step, bool completed, Brain& brain,
              float progressPercent = -1.f, float previousBestPercent = -1.f,
-             int studyBudget = -1) {
+             int studyBudget = -1, bool trustworthyAttempt = true) {
         if (watching) return false;
+        if (!trustworthyAttempt) {
+            // A baseline replay that disagreed with its own accepted trace is
+            // not a valid learning sample. Do not update the best path, memory
+            // bank, or training queue from a desynchronised run. Require two
+            // consecutive baseline divergences before unfreezing search; a
+            // single random hiccup must not rewrite a route, but persistent
+            // drift must eventually trigger a fresh, controlled experiment.
+            if (baselineReplayAttempt) {
+                baselineDriftStreakCount = std::min(3, baselineDriftStreakCount + 1);
+                if (baselineDriftStreakCount >= 2)
+                    stuck = std::min(100000, stuck + 1);
+            }
+            if (!original.empty()) { best = original; original.clear(); }
+            candidateActive = false;
+            refinementPending = false;
+            refinementPendingCursor = -1;
+            run.clear();
+            seen.clear();
+            forced.clear();
+            released.clear();
+            refreshReplayCache();
+            doing = "quarantined: replay drift";
+            technique = "waiting for a stable baseline replay";
+            return false;
+        }
+        if (trustworthyAttempt && baselineReplayAttempt)
+            baselineDriftStreakCount = 0;
+        if (refinementPending) {
+            refinementCursor = std::max(refinementCursor, refinementPendingCursor + 1);
+            refinementPending = false;
+        }
         // Step count alone is not progress: a player can move only a pixel or
         // remain near one obstacle while the timer keeps advancing. When the
         // caller supplies percent, require a meaningful percentage gain before
@@ -626,6 +1656,14 @@ public:
             ? (!beaten || run.size() < (original.empty() ? best : original).size())
             : (!beaten && meaningfulProgress);
 
+        // Reward only trusted experiments. A candidate that improves progress
+        // is a success; a quarantined replay never updates the operator model.
+        if (candidateActive && candidateOperator >= 0 && trustworthyAttempt) {
+            mutationBandit.observe(candidateOperatorMode, candidateOperator,
+                better ? 1.0 : 0.0);
+        }
+        candidateOperator = -1;
+
         // Every safely observed state is useful, including airborne cube states.
         for (auto const& s : seen) {
             // Only the final 24 physics ticks before a death are treated as
@@ -636,8 +1674,8 @@ public:
         }
         // Spend more learning time on a section that has resisted repeated
         // attempts, with a firm cap to keep death/attempt transitions responsive.
-        brain.study(studyBudget >= 0 ? studyBudget
-            : std::clamp(6000 + std::min(stuck, 50) * 240, 6000, 18000));
+        brain.queueStudy(studyBudget >= 0 ? studyBudget
+            : std::clamp(8000 + std::min(stuck, 50) * 320, 8000, 24000));
 
         if (!original.empty()) {
             best = original;
@@ -651,13 +1689,26 @@ public:
             stuck = 0;
             tried.clear();
             clearRetryCandidate();
+            // A candidate that genuinely advanced the route becomes the pivot
+            // for a local, multi-resolution timing sweep. The optimizer first
+            // tests +/-12, 6, 3 and 1 physics ticks, then hold-duration changes.
+            // Removing an input is validated separately and is not refined.
+            if (timingRefinementEnabled && candidateActive
+                && candidateMode != 3 && candidateMode != 5 && candidateLength > 0) {
+                refinementActive = true;
+                refinementCenter = candidateStart;
+                refinementCursor = 0;
+                refinementMode = std::clamp(candidateControlMode, 0, MODE_COUNT - 1);
+            }
         } else {
             ++stuck;
-            // No identical-candidate retry is scheduled in 6.7.0. Legacy retry
-            // fields remain readable only for compatibility with 6.5.0 saves.
+            // No identical-candidate retry is scheduled. Legacy retry fields
+            // remain readable for compatibility with older save-file formats.
             clearRetryCandidate();
         }
         if (completed) beaten = true;
+        candidateActive = false;
+        refreshReplayCache();
         return better;
     }
 
@@ -692,18 +1743,28 @@ public:
         for (auto const& p : savedBest) out << ' ' << p.mode;
         out << ' ' << frontierMode << ' ' << modeSwitchEventsCount << ' '
             << frontierTargetMode << '\n';
+        out << "GDAI68 1 " << refinementActive << ' ' << refinementCenter << ' '
+            << refinementCursor << ' ' << refinementMode << '\n';
+        out << "GDAI69 1 " << baselineDriftStreakCount << '\n';
+        out << "GDAI70 1";
+        for (int mode = 0; mode < MODE_COUNT; ++mode)
+            for (int arm = 0; arm < MutationBandit::ARMS; ++arm)
+                out << ' ' << mutationBandit.trials[mode][arm]
+                    << ' ' << std::setprecision(17) << mutationBandit.rewardSums[mode][arm];
+        out << '\n';
     }
 
     bool read(std::istream& in) {
         clear();
         size_t n = 0;
-        if (!(in >> bestStep >> beaten >> n) || n > 100000) {
+        if (!(in >> bestStep >> beaten >> n) || bestStep < 0 || bestStep > 100000000 || n > 100000) {
             clear();
             return false;
         }
         best.resize(n);
         for (auto& p : best) {
-            if (!(in >> p.start >> p.length) || p.start < 0 || p.length < 1 || p.length > 100000) {
+            if (!(in >> p.start >> p.length) || p.start < 0 || p.start > 100000000
+                || p.length < 1 || p.length > 100000 || p.start > 100000000 - p.length) {
                 clear();
                 return false;
             }
@@ -736,8 +1797,9 @@ public:
                 if (!(in >> count) || count > 100000) return false;
                 list.resize(count);
                 for (auto& p : list) {
-                    if (!(in >> p.start >> p.length) || p.start < 0
-                        || p.length < 1 || p.length > 100000) return false;
+                    if (!(in >> p.start >> p.length) || p.start < 0 || p.start > 100000000
+                        || p.length < 1 || p.length > 100000
+                        || p.start > 100000000 - p.length) return false;
                 }
                 return true;
             };
@@ -770,16 +1832,19 @@ public:
             }
             released.resize(count);
             for (auto& p : released) {
-                if (!(in >> p.start >> p.length) || p.start < 0
-                    || p.length < 1 || p.length > 100000) {
+                if (!(in >> p.start >> p.length) || p.start < 0 || p.start > 100000000
+                    || p.length < 1 || p.length > 100000
+                    || p.start > 100000000 - p.length) {
                     clear();
                     return false;
                 }
             }
             candidateStart = std::max(0, candidateStart);
             candidateLength = std::clamp(candidateLength, 0, 100000);
-            candidateMode = std::clamp(candidateMode, 0, 6);
+            candidateMode = std::clamp(candidateMode, 0, 9);
             stallEvents = std::max(0, stallEvents);
+        } else {
+            in.clear();
         }
         std::string modeMagic;
         int modeVersion = 0;
@@ -797,29 +1862,95 @@ public:
             frontierMode = std::clamp(frontierMode, 0, MODE_COUNT - 1);
             modeSwitchEventsCount = std::max(0, modeSwitchEventsCount);
             frontierTargetMode = std::clamp(frontierTargetMode, -1, MODE_COUNT - 1);
+        } else {
+            in.clear();
         }
+        std::string refinementMagic;
+        int refinementVersion = 0, active = 0;
+        if (in >> refinementMagic && refinementMagic == "GDAI68"
+            && in >> refinementVersion >> active >> refinementCenter
+                >> refinementCursor >> refinementMode && refinementVersion == 1) {
+            refinementActive = active != 0;
+            refinementCenter = std::clamp(refinementCenter, 0, 100000000);
+            refinementCursor = std::clamp(refinementCursor, 0, 22);
+            refinementMode = std::clamp(refinementMode, 0, MODE_COUNT - 1);
+            if (refinementCursor >= 22) refinementActive = false;
+        } else {
+            in.clear();
+        }
+        std::string driftMagic;
+        int driftVersion = 0, driftStreak = 0;
+        if (in >> driftMagic && driftMagic == "GDAI69"
+            && in >> driftVersion >> driftStreak && driftVersion == 1) {
+            baselineDriftStreakCount = std::clamp(driftStreak, 0, 3);
+        } else {
+            in.clear();
+        }
+        std::string banditMagic;
+        int banditVersion = 0;
+        if (in >> banditMagic && banditMagic == "GDAI70" && in >> banditVersion
+            && banditVersion == 1) {
+            MutationBandit loadedBandit;
+            bool validBandit = true;
+            for (int mode = 0; mode < MODE_COUNT && validBandit; ++mode) {
+                for (int arm = 0; arm < MutationBandit::ARMS; ++arm) {
+                    uint32_t count = 0;
+                    double sum = 0.0;
+                    if (!(in >> count >> sum) || count > 1000000u
+                        || !std::isfinite(sum) || sum < 0.0 || sum > static_cast<double>(count) + 1.0e-6) {
+                        validBandit = false;
+                        break;
+                    }
+                    loadedBandit.trials[mode][arm] = count;
+                    loadedBandit.rewardSums[mode][arm] = sum;
+                }
+            }
+            if (validBandit) mutationBandit = loadedBandit;
+            else in.clear(); // discard only the optional portfolio extension
+        } else {
+            in.clear();
+        }
+        std::stable_sort(best.begin(), best.end(), [](Press const& a, Press const& b) {
+            return a.start < b.start;
+        });
+        refreshReplayCache();
         return true;
     }
 
     // v2 progress: death next wentBack beaten count, then 4 numbers per jump.
-    void readOld(std::istream& in) {
+    bool readOld(std::istream& in) {
         clear();
         int death, next, back, before, resume;
         size_t n = 0;
         if (!(in >> death >> next >> back >> beaten >> n) || n > 100000) {
             clear();
-            return;
+            return false;
         }
         Press p;
-        while (best.size() < n && in >> p.start >> p.length >> before >> resume)
+        while (best.size() < n && in >> p.start >> p.length >> before >> resume) {
+            if (p.start < 0 || p.start > 100000000 || p.length < 1 || p.length > 100000
+                || p.start > 100000000 - p.length) {
+                clear();
+                return false;
+            }
             best.push_back(p);
-        bestStep = std::max(death, 0);
+        }
+        if (best.size() != n) { clear(); return false; }
+        bestStep = std::clamp(death, 0, 100000000);
+        std::stable_sort(best.begin(), best.end(), [](Press const& a, Press const& b) {
+            return a.start < b.start;
+        });
+        refreshReplayCache();
+        return true;
     }
 
 private:
     struct Seen { int step; Sight key; bool press; };
     std::vector<Press> run, original;
     std::vector<Seen> seen;
+    size_t bestCursor = 0;
+    int replayUntilStep = 0;
+    bool baselineReplayAttempt = false;
     std::set<uint64_t> tried;
     std::mt19937 rng{std::random_device{}()};
     std::vector<Press> forced;
@@ -842,9 +1973,24 @@ private:
     int previousSampleStep = -1;
     float previousSampleX = 0.f;
     float estimatedSpeedPerTick = 0.f;
+    float estimatedSpeedVariance = 0.f;
+    std::array<float, 7> speedSamples{};
+    int speedSampleCount = 0, speedSampleCursor = 0;
+    float outlierSpeedCandidate = 0.f;
+    int outlierSpeedCount = 0;
+    int baselineDriftStreakCount = 0;
     int experiments = 0;
     int duplicateCandidates = 0;
     int candidateStart = 0, candidateLength = 0, candidateMode = 0;
+    int candidateControlMode = Cube;
+    int candidateOperator = -1;
+    int candidateOperatorMode = Cube;
+    bool candidateActive = false;
+    bool timingRefinementEnabled = true;
+    bool refinementActive = false;
+    int refinementCenter = -1, refinementCursor = 0, refinementMode = Cube;
+    bool refinementPending = false;
+    int refinementPendingCursor = -1;
     int motionProbeStep = -1, stagnantWindows = 0;
     float motionProbeX = 0.f;
     int stallPulseStart = -1, stallPulseUntil = -1, stallPulseOffset = 0;
@@ -858,6 +2004,23 @@ private:
     bool lastBrainWasFlying = false;
     int lastBrainMode = Cube;
 
+    void resetSpeedEstimate() {
+        estimatedSpeedPerTick = 0.f;
+        estimatedSpeedVariance = 0.f;
+        speedSamples.fill(0.f);
+        speedSampleCount = 0;
+        speedSampleCursor = 0;
+        outlierSpeedCandidate = 0.f;
+        outlierSpeedCount = 0;
+    }
+
+    void refreshReplayCache() {
+        bestCursor = 0;
+        replayUntilStep = bestStep;
+        for (auto const& p : best)
+            replayUntilStep = std::max(replayUntilStep, p.start + p.length - 1);
+    }
+
     void clearRetryCandidate() {
         retryBest.clear();
         retryOriginal.clear();
@@ -867,8 +2030,8 @@ private:
     }
 
     void snapshotCandidate() {
-        // Kept as a compatibility hook for old call sites/save fields. 6.7.0
-        // deliberately does not replay an identical candidate on the next run.
+        // Kept as a compatibility hook for old call sites/save fields. The
+        // learner deliberately does not replay an identical candidate next run.
         clearRetryCandidate();
     }
 
@@ -1003,18 +2166,86 @@ private:
         auto target = s.nearestTarget(objectAware);
         float dx = target.dx;
         if (dx >= 0.f && previousSampleStep >= 0 && step > previousSampleStep) {
-            float measuredSpeed = std::abs(s.worldX - previousSampleX)
+            float measuredSpeed = (s.worldX - previousSampleX)
                 / static_cast<float>(step - previousSampleStep);
-            if (measuredSpeed > 0.01f) {
-                estimatedSpeedPerTick = estimatedSpeedPerTick <= 0.f
-                    ? measuredSpeed
-                    : estimatedSpeedPerTick * 0.65f + measuredSpeed * 0.35f;
+            if (measuredSpeed > 0.01f && std::isfinite(measuredSpeed)) {
+                // A single frame hitch, camera correction, checkpoint restore,
+                // or sampled position discontinuity must not swing the target
+                // ETA. Keep a tiny rolling window, use its median as speed, and
+                // use median absolute deviation as a robust uncertainty signal.
+                bool outlier = estimatedSpeedPerTick > 0.f
+                    && measuredSpeed > estimatedSpeedPerTick * 3.5f + 0.5f;
+                if (outlier) {
+                    // A real speed portal produces a repeated new velocity.
+                    // Confirm it with two similar samples; one teleport/hitch
+                    // cannot reset the established estimator by itself.
+                    float tolerance = std::max(0.5f, outlierSpeedCandidate * 0.20f);
+                    if (outlierSpeedCount > 0
+                        && std::abs(measuredSpeed - outlierSpeedCandidate) <= tolerance) {
+                        outlierSpeedCandidate = 0.5f * (outlierSpeedCandidate + measuredSpeed);
+                        ++outlierSpeedCount;
+                    } else {
+                        outlierSpeedCandidate = measuredSpeed;
+                        outlierSpeedCount = 1;
+                    }
+                    if (outlierSpeedCount >= 2) {
+                        speedSamples.fill(0.f);
+                        speedSamples[0] = outlierSpeedCandidate;
+                        speedSamples[1] = measuredSpeed;
+                        speedSampleCount = 2;
+                        speedSampleCursor = 2;
+                        estimatedSpeedPerTick = 0.5f * (outlierSpeedCandidate + measuredSpeed);
+                        estimatedSpeedVariance = 0.f;
+                        outlierSpeedCandidate = 0.f;
+                        outlierSpeedCount = 0;
+                    }
+                } else {
+                    outlierSpeedCandidate = 0.f;
+                    outlierSpeedCount = 0;
+                    speedSamples[speedSampleCursor] = measuredSpeed;
+                    speedSampleCursor = (speedSampleCursor + 1) % static_cast<int>(speedSamples.size());
+                    speedSampleCount = std::min(static_cast<int>(speedSamples.size()), speedSampleCount + 1);
+                    std::array<float, 7> sorted = speedSamples;
+                    std::sort(sorted.begin(), sorted.begin() + speedSampleCount);
+                    float median = sorted[speedSampleCount / 2];
+                    if (speedSampleCount % 2 == 0)
+                        median = 0.5f * (sorted[speedSampleCount / 2 - 1] + median);
+                    std::array<float, 7> deviations{};
+                    for (int i = 0; i < speedSampleCount; ++i)
+                        deviations[i] = std::abs(sorted[i] - median);
+                    std::sort(deviations.begin(), deviations.begin() + speedSampleCount);
+                    float mad = deviations[speedSampleCount / 2];
+                    if (speedSampleCount % 2 == 0)
+                        mad = 0.5f * (deviations[speedSampleCount / 2 - 1] + mad);
+                    estimatedSpeedPerTick = estimatedSpeedPerTick > 0.f
+                        ? estimatedSpeedPerTick * 0.35f + median * 0.65f : median;
+                    estimatedSpeedVariance = mad * 1.4826f; // normal-consistent MAD
+                }
                 int eta = static_cast<int>(std::lround(dx / estimatedSpeedPerTick));
-                // Hazards and blocks need an earlier decision; interactive pads
-                // and rings are generally activated much closer to contact.
-                int lead = target.kind <= 1 ? 28
-                    : target.kind <= 3 ? 18
-                    : target.kind == 6 ? 14 : 8;
+                // Click timing depends on both object behavior and movement
+                // physics. Continuous steering needs earlier lane changes than
+                // a tap-to-jump mode; interactive objects are still approached
+                // later than lethal collision geometry.
+                int lead = 28;
+                if (target.kind <= 1) {
+                    switch (s.modeId()) {
+                        case Ship: lead = 34; break;
+                        case Ball: lead = 26; break;
+                        case Ufo: lead = 18; break;
+                        case Wave: lead = 36; break;
+                        case Robot: lead = 26; break;
+                        case Spider: lead = 14; break;
+                        case Swing: lead = 30; break;
+                        default: break;
+                    }
+                } else if (target.kind <= 3) lead = 18;
+                else if (target.kind == 6) lead = 14;
+                else lead = 8;
+                float relativeUncertainty = estimatedSpeedVariance
+                    / std::max(0.05f, estimatedSpeedPerTick);
+                int safetyLead = std::clamp(static_cast<int>(std::lround(
+                    relativeUncertainty * std::min(eta, 120) * 0.18f)), 0, 12);
+                lead += safetyLead;
                 // Keep the predicted *decision tick* even after it moves into the past.
                 // Clamping it to `step` made the target creep forward as the obstacle
                 // approached: once the object entered the nearest grid column, every
@@ -1059,8 +2290,66 @@ private:
         return bestIndex;
     }
 
+    bool proposeRefinementCandidate(std::vector<Press> const& baselineBest) {
+        // Fine-tune the exact action that helped the last accepted improvement.
+        // This is a deterministic coordinate-descent pass: timing first, then
+        // hold duration. It does not randomly move an unrelated jump elsewhere.
+        static constexpr int timeOffsets[] = {12, -12, 6, -6, 3, -3, 1, -1};
+        static constexpr int holdLengths[] = {1, 2, 3, 4, 6, 8, 12, 16, 24, 32, 48, 64, 96, 120};
+        int action = nearestAction(refinementCenter, 480, refinementMode);
+        if (action < 0 || action >= static_cast<int>(baselineBest.size())) {
+            refinementActive = false;
+            return false;
+        }
+        uint64_t baseline = candidateFingerprint(baselineBest, {}, {});
+        while (refinementCursor < 22) {
+            int cursor = refinementCursor;
+            std::vector<Press> candidate = baselineBest;
+            if (cursor < static_cast<int>(std::size(timeOffsets))) {
+                candidate[action].start = std::clamp(
+                    baselineBest[action].start + timeOffsets[cursor], anchorStep,
+                    std::max(anchorStep, bestStep - 1));
+                candidateStart = candidate[action].start;
+                candidateLength = candidate[action].length;
+                candidateMode = 7; // fine timing refinement
+            candidateOperator = -1;
+            } else {
+                int lengthIndex = cursor - static_cast<int>(std::size(timeOffsets));
+                candidate[action].length = holdLengths[lengthIndex];
+                candidateStart = candidate[action].start;
+                candidateLength = candidate[action].length;
+                candidateMode = 8; // hold-duration refinement
+            candidateOperator = -1;
+            }
+            candidate[action].mode = refinementMode;
+            candidateControlMode = refinementMode;
+            uint64_t id = candidateFingerprint(candidate, {}, {});
+            if (id == baseline || !tried.insert(id).second) {
+                ++duplicateCandidates;
+                ++refinementCursor;
+                continue;
+            }
+            best = std::move(candidate);
+            original = baselineBest;
+            cut = std::max(anchorStep, std::min(refinementCenter, candidateStart) - 2);
+            candidateActive = true;
+            refinementPending = true;
+            refinementPendingCursor = cursor;
+            technique = candidateMode == 7 ? "refining a successful jump time"
+                                           : "refining a successful hold duration";
+            doing = "testing a nearby timing improvement";
+            ++experiments;
+            snapshotCandidate();
+            return true;
+        }
+        refinementActive = false;
+        refinementPending = false;
+        refinementPendingCursor = -1;
+        return false;
+    }
+
     void proposeCandidate() {
-        // 6.7.0: every death produces a genuinely different effective control
+        // v6.6+: every death produces a genuinely different effective control
         // schedule. First split existing long holds with an explicit release;
         // otherwise inject a timed tap around the last known failure point.
         // 240 physics ticks = 1 second. Start with +/-0.1s timing jumps
@@ -1098,9 +2387,21 @@ private:
         // The experiment mode rotates rather than spending dozens of attempts
         // on a narrow offset sweep. If a long hold covers the frontier, mode 0
         // cuts a release gap into it immediately.
-        int mode = ordinal % 5;
         bool continuousFlight = controlMode == Ship || controlMode == Wave || controlMode == Swing;
+        // Do not let the portfolio choose an operator that cannot apply to the
+        // current frontier. This prevents an unavailable arm from being selected
+        // forever and then silently falling through to a different mutation.
+        uint8_t allowedOperators = hasHoldAtTarget ? 0x1Fu
+            : action >= 0 ? static_cast<uint8_t>((1u << 1) | (1u << 2) | (1u << 4))
+                          : static_cast<uint8_t>(1u << 2);
+        int mode = continuousFlight ? 0
+            : mutationBandit.chooseMasked(controlMode, rng, allowedOperators);
         const std::vector<Press> baselineBest = best;
+        candidateActive = false;
+        if (timingRefinementEnabled && refinementActive
+            && proposeRefinementCandidate(baselineBest)) {
+            return;
+        }
         // Claude's requested "only jump when needed" test: if telemetry saw a
         // cube jump return to its takeoff height, try a separate candidate with
         // that exact input removed. Keep it experimental; only accept it if the
@@ -1121,8 +2422,12 @@ private:
                     candidateStart = removedStart;
                     candidateLength = found->length;
                     candidateMode = 3;
+                    candidateControlMode = Cube;
+                    candidateOperator = 4;
+                    candidateOperatorMode = Cube;
                     cut = std::max(anchorStep, removedStart - 2);
                     ++experiments;
+                    candidateActive = true;
                     technique = "testing removal of a same-height jump";
                     doing = "validating a shorter jump path";
                     snapshotCandidate();
@@ -1200,12 +2505,14 @@ private:
                 candidateStart = changedStart;
                 candidateLength = holdLength;
                 candidateMode = 6;
+                candidateOperator = 5;
+                candidateOperatorMode = controlMode;
             }
             // If an existing hold covers the target, prefer a release-gap
             // mutation. That changes the actual button state even if adding a
             // new press would simply merge into the old long hold.
             else if ((hasHoldAtTarget || (coveringIndex >= 0 && attempt % 3 == 0))
-                && (thisMode == 0 || thisMode == 3 || attempt == 0)) {
+                && (thisMode == 0 || thisMode == 3)) {
                 auto const& hold = baselineBest[coveringIndex];
                 int latestUsefulGap = std::max(hold.start + 1,
                     std::min(hold.start + hold.length - 2, bestStep - 24));
@@ -1214,13 +2521,15 @@ private:
                     std::max(2, bestStep - gapStart - 1)}));
                 int gap = std::clamp(6 + ((ordinal * 7 + attempt * 11) % maxGap), 2, maxGap);
                 offWindows.push_back({gapStart, gap, controlMode});
-                if (thisMode == 3 || ordinal % 2 == 1) {
+                if (thisMode == 3) {
                     int tapStart = gapStart + gap + 2 + (attempt % 11);
                     onWindows.push_back({tapStart, std::clamp(changedLength, 1, 24), controlMode});
                 }
                 candidateStart = gapStart;
                 candidateLength = gap;
                 candidateMode = 0; // release gap
+                candidateOperator = thisMode == 3 ? 3 : 0;
+                candidateOperatorMode = controlMode;
             } else if (thisMode == 1 && action >= 0 && action < static_cast<int>(candidate.size())) {
                 // Move and resize an existing input rather than layering a new
                 // press on top of it.
@@ -1230,12 +2539,16 @@ private:
                 candidateStart = changedStart;
                 candidateLength = candidate[action].length;
                 candidateMode = 1;
+                candidateOperator = 1;
+                candidateOperatorMode = controlMode;
             } else if (thisMode == 2 || action < 0) {
                 // Insert a fresh tap when there is no useful prior input to edit.
                 onWindows.push_back({changedStart, std::clamp(changedLength, 1, 48), controlMode});
                 candidateStart = changedStart;
                 candidateLength = onWindows.back().length;
                 candidateMode = 2;
+                candidateOperator = 2;
+                candidateOperatorMode = controlMode;
             } else if (thisMode == 4 && action >= 0 && action < static_cast<int>(candidate.size())) {
                 // Remove the nearby action and test a different short pulse.
                 candidate.erase(candidate.begin() + action);
@@ -1243,6 +2556,8 @@ private:
                 candidateStart = changedStart;
                 candidateLength = onWindows.back().length;
                 candidateMode = 3;
+                candidateOperator = 4;
+                candidateOperatorMode = controlMode;
             } else {
                 // Paired pulses always contain a release gap. The second press
                 // is separately timed so rings/orbs are not treated as holds.
@@ -1252,11 +2567,18 @@ private:
                 candidateStart = changedStart;
                 candidateLength = onWindows.front().length;
                 candidateMode = 4;
+                candidateOperator = 4;
+                candidateOperatorMode = controlMode;
             }
 
+            std::stable_sort(candidate.begin(), candidate.end(), [](Press const& a, Press const& b) {
+                return a.start < b.start;
+            });
             uint64_t id = candidateFingerprint(candidate, onWindows, offWindows);
             if (id != baseline && tried.insert(id).second) {
                 unique = true;
+                candidateActive = true;
+                candidateControlMode = controlMode;
                 forced = onWindows;
                 released = offWindows;
                 best = candidate;
@@ -1284,18 +2606,23 @@ private:
             }
             if (id != baseline && tried.insert(id).second) {
                 unique = true;
+                candidateActive = true;
+                candidateControlMode = controlMode;
                 forced = onWindows;
                 released.clear();
                 best = candidate;
                 candidateStart = fallbackStart;
                 candidateLength = fallbackLength;
                 candidateMode = 2;
+                candidateOperator = continuousFlight ? 5 : 2;
+                candidateOperatorMode = controlMode;
                 technique = "alternate timing fallback";
             }
         }
 
         ++experiments;
         if (!unique) {
+            candidateActive = false;
             // Do not pretend a duplicate is new. Leave the input released and
             // clearly report that the local timing space needs a wider reset.
             forced.clear();
@@ -1304,6 +2631,7 @@ private:
             candidateStart = target;
             candidateLength = 0;
             candidateMode = 5;
+            candidateOperator = -1;
         }
         doing = "executing a fresh timing experiment";
         original = baselineBest; // restore baseline if this candidate does not improve progress
